@@ -38,6 +38,27 @@ jobs:
         run: ctest --test-dir build --build-config Release --output-on-failure -R hello_xport
         continue-on-error: true
 
+  # 以下游项目的身份把 xport 当库用：FetchContent、安装后 find_package、pkg-config 三种写法。
+  # 下游设 C++17 并把 xport 链进 SHARED 库，守住 C++20 传递和 -fPIC 两个使用要求。
+  consumer:
+    name: consumer-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-gcc, cc: gcc, cxx: g++ }
+          - { os: macos-latest, name: macos-clang, cc: clang, cxx: clang++ }
+          - { os: windows-latest, name: windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Consumer builds
+        shell: bash
+        run: ./scripts/check_consumer.sh
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+
   sanitizers:
     name: asan-ubsan
     runs-on: ubuntu-latest
