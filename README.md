@@ -169,6 +169,26 @@ for (xport::Time now = 0; !sender.SendComplete(); now += 100) {
 - **`Tick(now)` 的 `now` 必须单调递增**，且由调用方提供。仿真用虚拟时间，真实路径用
   `MonotonicUs()`；端点自己缓存时间会让仿真失去确定性。
 
+**不想忙轮询**：`NextWakeup()` 返回下一次必须 `Tick` 的时刻，拿它当等待超时即可——
+没事时线程睡下去，定时器到点时正好醒。收到过包的那一轮不要睡，批量里后面多半还有：
+
+```cpp
+auto poller = xport::Poller::Create(&err);  // epoll / kqueue / WSAPoll
+poller->Add(sock->native_handle(), &err);
+for (;;) {
+  const xport::Time now = xport::MonotonicUs();
+  conn.Tick(now);
+  const std::size_t n = sock->Recv(&batch, now);
+  for (std::size_t i = 0; i < n; ++i) conn.OnPacket(xport::Bytes(batch[i].data), now);
+  /* Peek / Consume ... */
+  // NextWakeup() == kNever 表示没有任何定时器：一直睡到有包到达（或别的 fd 可读）
+  if (n == 0) poller->WaitUntil(conn.NextWakeup(), xport::MonotonicUs(), /*spin_us=*/50);
+}
+```
+
+已经有自己的事件循环（libevent、asio、libuv）的话，把 `native_handle()` 注册进去，
+定时器设成 `NextWakeup()` 即可，不需要 `Poller`。
+
 ---
 
 ## 实测数据
@@ -289,6 +309,7 @@ CUBIC 的可信度不来自"跑得快"，来自**曲线能被独立算出**。�
 | [**cc-validation.html**](docs/cc-validation.html) | 拥塞控制正确性验证 · 逐事件降窗比例与理论曲线对照 |
 | [**benchmarks.md**](docs/benchmarks.md) | 仿真性能矩阵 · 丢包扫描 / 带宽扫描 / 多流 / CUBIC vs AIMD |
 | [**scaling.md**](docs/scaling.md) | 单流带宽上限分析 · 从 1 Gbps 到 400 G 的瓶颈推算 |
+| [**event-loop.md**](docs/event-loop.md) | 空闲时睡下去 · `NextWakeup` 的设计、macOS 定时器合并、CPU 与吞吐 A/B、变异测试 |
 
 **关于验证方法**：CUBIC 的理论曲线由 Python 按 RFC 独立回算，不复用 C++ 实现。
 拿自己的实现证明自己正确，是自证循环，不成立。
@@ -319,6 +340,7 @@ CUBIC 的可信度不来自"跑得快"，来自**曲线能被独立算出**。�
 | pacing | ✅ | 令牌桶，慢启动 2×、拥塞避免 1.25×，突发 8 包 |
 | 流控 | ✅ | MAX_DATA 连接级窗口 + 随 ACK 捎带 + 探测防死锁 |
 | 真实 socket 后端 | ✅ | `IoEndpoint` + Winsock / BSD socket，非阻塞轮询；CI 覆盖 Linux / macOS / Windows |
+| 空闲休眠 | ✅ | `Transport::NextWakeup()` 给出下一个截止时刻，`Poller`（epoll / kqueue / WSAPoll）按它睡下去；空闲 CPU 100% → 2%，吞吐不变，见 [event-loop.md](docs/event-loop.md) |
 | 握手 / CID 协商 / cookie | ❌ | 当前两端静态配对，窗口由配置约定 |
 | 加密 | ❌ | v1 明文 |
 | 批量收发 | ✅ | Linux `sendmmsg` / macOS `sendmsg_x`（私有 syscall，运行时探测 + 回退）；Windows 待做。单流 +26%，syscall/包 2.22 → 0.45 |
@@ -360,6 +382,7 @@ include/xport/
   io.h          IoEndpoint 抽象
   sim.h         确定性链路仿真 + SimEndpoint
   udp.h         真实 UDP socket 后端（Winsock / BSD）
+  poller.h      带超时的可读等待（epoll / kqueue / WSAPoll / poll），事件循环用
   transport.h   连接：可靠传输、重组、流控、DRR 调度
 src/            对应实现
 tests/          test_framework.h（自研，零依赖）+ wire / cc / transport 用例
@@ -368,7 +391,7 @@ apps/           xport_demo       演示
                 xport_ccprobe    轨迹探针
                 xport_cpubench   单包 CPU 成本
                 xport_udp_bench  真实 socket 回环基准
-docs/           四份报告（见上表）
+docs/           五份报告（见上表）
 docs/figs/      README 内嵌图表（独立 SVG，由 scripts/plot_*.py 生成）
 examples/       hello_xport.cpp  最小可运行示例
 scripts/        quickbuild.sh · plot_cc.py · plot_udp.py · plot_readme.py
@@ -398,7 +421,8 @@ python scripts/plot_readme.py
 
 `xport_udp_bench` 主要参数：`--mb` 数据量 · `--streams` 并发流 ·
 `--window` 接收窗口 · `--relay-loss` 进程内转发代理注入真实丢包 ·
-`--no-coalesce` 关闭帧聚合做 A/B · `--sweep` 跑完整矩阵
+`--no-coalesce` 关闭帧聚合做 A/B · `--wait sleep` 空闲时按 `NextWakeup` 休眠（默认忙轮询）·
+`--sweep` 跑完整矩阵
 
 </details>
 

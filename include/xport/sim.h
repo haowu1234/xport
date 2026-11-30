@@ -50,6 +50,9 @@ class SimLink {
   void SetExtraDelay(u32 to, Time us);
   // 取出一个在 now 时刻已到达 to 的包；没有则返回 false
   bool Poll(u32 to, std::vector<u8>* out, Time now);
+  // to 端下一个包的到达时刻；没有在途包返回 kNever。事件驱动的循环用它和
+  // Transport::NextWakeup() 一起决定时间直接跳到哪，而不是按固定步长推进。
+  Time NextArrival(u32 to) const;
 
   u64 dropped() const { return dropped_; }
   u64 queue_drops() const { return queue_drops_; }

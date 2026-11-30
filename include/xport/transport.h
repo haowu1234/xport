@@ -78,6 +78,22 @@ class Transport {
   // 收到一个完整 UDP 包
   void OnPacket(Bytes pkt, Time now);
 
+  // 下一次**必须**调用 Tick 的时刻（绝对时间，与传给 Tick 的 now 同一时基）。
+  //   * 返回值 <= now：现在就有事可做，立刻 Tick；
+  //   * kNever：没有任何定时器在等，只有收到包或应用 Write 才会产生新工作。
+  //
+  // 为什么需要它：没有截止时刻，调用方只能忙轮询——空闲连接也会把一个核跑满，
+  // 一个线程也没法挂多条连接。有了它，事件循环可以把 epoll/kqueue 的超时设成
+  // NextWakeup() - now，没事时睡下去，定时器到点时正好醒。
+  //
+  // 覆盖 Tick 里的全部定时器：PTO、ACK 合并窗口、流控探测、pacing 令牌放行。
+  // 时间阈值判丢不在其中——DetectLoss 只在处理 ACK 时运行，不靠 Tick 驱动，
+  // 没有 ACK 时由 PTO 兜底。被 cwnd 挡住时也不需要单独唤醒：能解开 cwnd 的只有 ACK。
+  //
+  // 返回的时刻只会偏早不会偏晚：早醒一次的代价是一次空 Tick，晚醒的代价是定时器失效。
+  // 调用方在 Write、OnPacket、Consume 之后都要重新取，因为它们都可能把截止时刻提前。
+  Time NextWakeup() const;
+
   // 发送端视角：所有流的字节都已发出且被确认
   bool SendComplete() const;
   // 应用已消费的字节数（不是"已收到"——收到但不消费不计入）
@@ -246,6 +262,11 @@ class Transport {
 
   void SendData(Time now);
   bool HasUnsentData() const;  // 流控允许范围内还有没发过的新数据
+  // SendData 下一次能真正发出东西的时刻（NextWakeup 的发送分量）。必须与 SendData
+  // 的放行条件逐条对应：这里放宽了会空转，收紧了会让传输停住。
+  Time SendReadyAt() const;
+  // HasSentRoom 的只读版本：不推进 oldest_pn_、不扩容，只回答"SendData 能不能腾出槽位"
+  bool SentRoomAvailable() const;
   void SendAck(Time now);
   void SendProbe(Time now);
   void RefillPacer(Time now);

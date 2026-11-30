@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "xport/poller.h"
 #include "xport/sim.h"
 #include "xport/transport.h"
 #include "xport/udp.h"
@@ -144,15 +145,17 @@ class Relay {
   u16 tx_side_port() const { return sa_->bound_port(); }
   u16 rx_side_port() const { return sb_->bound_port(); }
 
-  void Pump(Time now) {
-    PumpOne(sa_.get(), sb_.get(), now);
-    PumpOne(sb_.get(), sa_.get(), now);
+  // 返回本轮转发（含丢弃）的报文数；休眠模式据此判断"这一轮有没有事"
+  std::size_t Pump(Time now) {
+    return PumpOne(sa_.get(), sb_.get(), now) + PumpOne(sb_.get(), sa_.get(), now);
   }
 
   u64 dropped() const { return dropped_; }
+  long long fd_a() const { return sa_->native_handle(); }
+  long long fd_b() const { return sb_->native_handle(); }
 
  private:
-  void PumpOne(UdpSocket* from, UdpSocket* to, Time now) {
+  std::size_t PumpOne(UdpSocket* from, UdpSocket* to, Time now) {
     const std::size_t n = from->Recv(&batch_, now);
     for (std::size_t i = 0; i < n; ++i) {
       if (loss_ > 0 && rng_.NextUnit() * 100.0 < loss_) {
@@ -161,6 +164,7 @@ class Relay {
       }
       to->Send(Bytes(batch_[i].data), now);
     }
+    return n;
   }
 
   std::unique_ptr<UdpSocket> sa_, sb_;
@@ -188,6 +192,10 @@ struct RunOpts {
   double relay_loss = 0.0;
   CcAlgo algo = CcAlgo::kCubic;
   u32 copa_dq_floor_us = 0;
+  // 等待方式。false = 忙轮询（默认，测协议栈本身的成本，不被唤醒延迟污染）；
+  // true = 没事可做时按 Transport::NextWakeup() 睡进 epoll/kqueue，截止时刻不到 spin_us 时自旋
+  bool sleep = false;
+  u32 spin_us = 50;
 };
 
 struct Result {
@@ -211,6 +219,7 @@ struct Result {
   bool complete = false;
   double mbps_min = 0;     // 多次运行的最小/最大吞吐：极差本身也是结论
   double mbps_max = 0;
+  u64 waits = 0, io_wakeups = 0, timeouts = 0, spins = 0;  // 休眠模式的 Poller 计数
   std::string err;
 };
 
@@ -250,6 +259,20 @@ Result RunXport(const RunOpts& o) {
     if (!tx_sock->Connect(kLocal, rx_sock->bound_port(), &err) ||
         !rx_sock->Connect(kLocal, tx_sock->bound_port(), &err)) {
       r.err = "connect 失败: " + err;
+      return r;
+    }
+  }
+
+  std::unique_ptr<Poller> poller;
+  if (o.sleep) {
+    poller = Poller::Create(&err);
+    bool added = poller && poller->Add(tx_sock->native_handle(), &err) &&
+                 poller->Add(rx_sock->native_handle(), &err);
+    if (added && use_relay) {
+      added = poller->Add(relay.fd_a(), &err) && poller->Add(relay.fd_b(), &err);
+    }
+    if (!added) {
+      r.err = "创建 Poller 失败: " + err;
       return r;
     }
   }
@@ -320,9 +343,11 @@ Result RunXport(const RunOpts& o) {
   double cwnd_min = 1e18;
   u64 samples = 0;
 
-  const auto step = [&]() {
+  // 返回这一轮有没有收到任何报文
+  const auto step = [&]() -> bool {
     now = MonotonicUs() - t0;
-    if (use_relay) relay.Pump(now);
+    std::size_t got = 0;
+    if (use_relay) got += relay.Pump(now);
 
     tx.Tick(now);
     rx.Tick(now);
@@ -331,6 +356,7 @@ Result RunXport(const RunOpts& o) {
     for (std::size_t i = 0; i < n1; ++i) tx.OnPacket(Bytes(ba[i].data), now);
     const std::size_t n2 = rx_sock->Recv(&bb, now);
     for (std::size_t i = 0; i < n2; ++i) rx.OnPacket(Bytes(bb[i].data), now);
+    got += n1 + n2;
 
     // 消费式接收：不消费，流控窗口就不前进，传输会停在中途
     for (int k = 0; k < o.streams; ++k) {
@@ -357,6 +383,16 @@ Result RunXport(const RunOpts& o) {
                    double(rx.DeliveredBytes()) / 1024.0);
       next_sample = now + 1000;  // 1 ms 采样
     }
+    return got > 0;
+  };
+
+  // 一轮事件循环：处理完之后，如果这一轮什么都没收到，就按截止时刻睡下去。
+  // 收到过报文就不睡：批量收发一次最多取 32 个，收到了说明后面很可能还有。
+  // cap 是调用方自己的截止时刻（小消息模式的下一轮开始、整体超时）。
+  const auto turn = [&](Time cap) {
+    if (step() || !poller) return;
+    const Time deadline = std::min({tx.NextWakeup(), rx.NextWakeup(), cap});
+    poller->WaitUntil(deadline, MonotonicUs() - t0, o.spin_us);
   };
 
   if (o.msg > 0) {
@@ -366,13 +402,13 @@ Result RunXport(const RunOpts& o) {
         if (o.verify) expect[std::size_t(k)].Update(Bytes(payloads[std::size_t(k)]));
       }
       const Time until = MonotonicUs() - t0 + o.gap_us;
-      while (MonotonicUs() - t0 < until) step();
+      while (MonotonicUs() - t0 < until) turn(until);
       if (MonotonicUs() - t0 > limit) break;
     }
-    while (!tx.SendComplete() && MonotonicUs() - t0 < limit) step();
+    while (!tx.SendComplete() && MonotonicUs() - t0 < limit) turn(limit);
   } else {
     while (!tx.SendComplete()) {
-      step();
+      turn(limit);
       if (now >= limit) break;
     }
   }
@@ -406,6 +442,12 @@ Result RunXport(const RunOpts& o) {
   r.send_sys = tx_sock->send_syscalls() + rx_sock->send_syscalls();
   r.recv_sys = tx_sock->recv_syscalls() + rx_sock->recv_syscalls();
   r.relay_drop = relay.dropped();
+  if (poller) {
+    r.waits = poller->waits();
+    r.io_wakeups = poller->io_wakeups();
+    r.timeouts = poller->timeouts();
+    r.spins = poller->spins();
+  }
 
   bool all_arrived = true;
   bool hash_ok = true;
@@ -551,6 +593,18 @@ void PrintRow(const Result& r) {
   if (!r.err.empty()) std::printf("   !! %s\n", r.err.c_str());
 }
 
+// CPU 占用 = 进程 CPU 时间 / 墙钟。忙轮询下它恒为 100%（一个核），休眠模式下才有意义
+void PrintCpu(const Result& r) {
+  const double pct = r.wall_ms > 0 ? 100.0 * r.cpu_ms / r.wall_ms : 0.0;
+  std::printf("   CPU %.1f ms / 墙钟 %.1f ms = %.0f%%", r.cpu_ms, r.wall_ms, pct);
+  if (r.waits + r.spins > 0) {
+    std::printf("  | 睡眠 %llu 次（被包唤醒 %llu，超时 %llu），截止时刻太近而自旋 %llu 次",
+                (unsigned long long)r.waits, (unsigned long long)r.io_wakeups,
+                (unsigned long long)r.timeouts, (unsigned long long)r.spins);
+  }
+  std::printf("\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -574,6 +628,13 @@ int main(int argc, char** argv) {
     else if (a == "--gap" && i + 1 < argc) base.gap_us = u32(std::atoi(argv[++i]));
     else if (a == "--relay-loss" && i + 1 < argc) base.relay_loss = std::atof(argv[++i]);
     else if (a == "--copa-dq-floor" && i + 1 < argc) base.copa_dq_floor_us = u32(std::atoi(argv[++i]));
+    else if (a == "--wait" && i + 1 < argc) {
+      const std::string w = argv[++i];
+      if (w == "spin") base.sleep = false;
+      else if (w == "sleep") base.sleep = true;
+      else { std::printf("未知等待方式: %s（spin|sleep）\n", w.c_str()); return 2; }
+    }
+    else if (a == "--spin-us" && i + 1 < argc) base.spin_us = u32(std::atoi(argv[++i]));
     else if (a == "--cc" && i + 1 < argc) {
       const std::string n = argv[++i];
       bool found = false;
@@ -598,6 +659,9 @@ int main(int argc, char** argv) {
           "  --relay-loss PCT 用进程内转发代理注入丢包（百分数）\n"
           "  --cc ALGO        拥塞控制：cubic|reno|bbr|bbr2|bbr3|copa，默认 cubic\n"
           "  --copa-dq-floor US  Copa 排队时延噪声下限（微秒），默认 0\n"
+          "  --wait MODE      spin = 忙轮询（默认）；sleep = 空闲时按 NextWakeup 睡进\n"
+          "                   epoll/kqueue，用来看空闲 CPU 占用\n"
+          "  --spin-us US     sleep 模式下截止时刻不到这么近就自旋不睡，默认 50\n"
           "  --limit S        单次超时（秒），默认 60\n"
           "  --trace FILE     导出 cwnd/RTT 轨迹 CSV\n"
           "  --csv FILE       导出结果 CSV\n");
@@ -605,7 +669,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::printf("=== 真实 socket 回环基准（127.0.0.1，单线程忙轮询）===\n\n");
+  std::printf("=== 真实 socket 回环基准（127.0.0.1，单线程%s）===\n\n",
+              base.sleep ? "，空闲时休眠" : "忙轮询");
   std::printf("[基线] 裸 UDP（无协议处理）\n");
   const RawStats raw = RunRaw(30000, 5000);
   if (!raw.ok) {
@@ -701,6 +766,7 @@ int main(int argc, char** argv) {
     if (o.msg > 0) o.mb = double(o.msg) * double(o.rounds) * o.streams / 1048576.0;
     Result r = RunXport(o);
     PrintRow(r);
+    PrintCpu(r);
     all.push_back(r);
     if (!r.err.empty()) return 1;
   }

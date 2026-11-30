@@ -8,8 +8,12 @@ add_executable(xport_tests
   test_rate_sample.cpp
   test_bbr.cpp
   test_bbr3.cpp
+  test_wakeup.cpp
+  test_poller.cpp
 )
-target_link_libraries(xport_tests PRIVATE xport)
+# test_poller 里起了一个 std::thread；glibc 2.34 之前不显式链接 pthread 会在运行时报错
+find_package(Threads REQUIRED)
+target_link_libraries(xport_tests PRIVATE xport Threads::Threads)
 target_include_directories(xport_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_test(NAME xport_tests COMMAND xport_tests)
