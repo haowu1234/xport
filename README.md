@@ -117,6 +117,56 @@ cmake --build build --config Release
 
 ---
 
+## 集成到你的项目
+
+xport 是一个静态库 + 一组公开头，导出目标 `xport::xport`。它会把使用要求一并传给你：
+C++20（公开头用了 `std::span`，你的工程设 C++17 也没关系，链接 `xport::xport` 的目标会被抬到 C++20）、
+include 路径、Windows 上的 `ws2_32`、MSVC 上的 `/utf-8`。静态库按 `-fPIC` 编译，可以链进你的共享库。
+
+**A. FetchContent（推荐，不用先安装）**
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(xport
+  GIT_REPOSITORY https://github.com/haowu1234/xport.git
+  GIT_TAG        <commit 或 tag>)
+FetchContent_MakeAvailable(xport)
+
+target_link_libraries(your_app PRIVATE xport::xport)
+```
+
+作为子项目引入时，xport 只构建库本身：测试、工具、示例默认不编，也不会改你的
+`CMAKE_BUILD_TYPE`。`add_subdirectory(third_party/xport)` 的效果相同。
+
+**B. 安装后 find_package**
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix /opt/xport
+```
+
+```cmake
+find_package(xport 0.1 CONFIG REQUIRED)   # 配置时加 -DCMAKE_PREFIX_PATH=/opt/xport
+target_link_libraries(your_app PRIVATE xport::xport)
+```
+
+0.x 阶段次版本之间不保证兼容：`find_package(xport 0.1)` 只接受 0.1.*。
+不用 CMake 的话也装了 `xport.pc`，但 pkg-config 表达不了"需要 C++20"，要自己加 `-std=c++20`：
+`c++ -std=c++20 $(pkg-config --cflags --libs xport) app.cpp`。
+
+| 选项 | 默认（顶层 / 子项目） | 说明 |
+|---|---|---|
+| `XPORT_BUILD_TESTS` | ON / OFF | 单元测试 `xport_tests` |
+| `XPORT_BUILD_APPS` | ON / OFF | demo、bench、ccprobe 等工具 |
+| `XPORT_BUILD_EXAMPLES` | ON / OFF | `examples/` |
+| `XPORT_INSTALL` | ON / OFF | 安装与导出规则。子项目模式下如果你自己要 `install(EXPORT)` 一个链接了 xport 的静态库，把它打开 |
+
+[`tests/consumer/`](tests/consumer/) 是一个最小下游工程，
+[`scripts/check_consumer.sh`](scripts/check_consumer.sh) 用它把上面几种写法各跑一遍（CI 的 consumer job）。
+
+---
+
 ## 用法
 
 完整可编译版本见 [`examples/hello_xport.cpp`](examples/hello_xport.cpp)

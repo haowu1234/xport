@@ -1,0 +1,6 @@
+@PACKAGE_INIT@
+
+# xport 没有第三方依赖；Windows 上的 ws2_32 是系统库，已按名字写进 xportTargets.cmake。
+include("${CMAKE_CURRENT_LIST_DIR}/xportTargets.cmake")
+
+check_required_components(xport)

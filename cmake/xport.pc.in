@@ -1,0 +1,10 @@
+prefix=@XPORT_PC_PREFIX@
+libdir=@XPORT_PC_LIBDIR@
+includedir=@XPORT_PC_INCLUDEDIR@
+
+Name: xport
+Description: Reliable transport over UDP (requires C++20 in the consumer)
+Version: @PROJECT_VERSION@
+Cflags: -I${includedir}
+Libs: -L${libdir} -lxport
+Libs.private: @XPORT_PC_LIBS_PRIVATE@
