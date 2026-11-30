@@ -61,6 +61,9 @@ class UdpSocket final : public IoEndpoint {
   const char* last_error() const override { return err_; }
 
   u16 bound_port() const { return bound_port_; }
+  // 底层 socket 句柄（POSIX fd / Windows SOCKET），用于注册进 Poller 或外部事件循环
+  // （libevent、asio、libuv……）。只用来等可读事件；读写仍然走 Recv / Send。
+  long long native_handle() const { return fd_; }
   // 内核实际给到的缓冲（回读值），用于如实报告——申请值经常被截断
   int actual_rcvbuf() const { return actual_rcvbuf_; }
   int actual_sndbuf() const { return actual_sndbuf_; }

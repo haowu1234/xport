@@ -94,6 +94,12 @@ bool SimLink::Poll(u32 to, std::vector<u8>* out, Time now) {
   return true;
 }
 
+Time SimLink::NextArrival(u32 to) const {
+  auto it = queues_.find(to);
+  if (it == queues_.end() || it->second.empty()) return kNever;
+  return it->second.top().at;
+}
+
 std::size_t SimLink::in_flight() const {
   std::size_t n = 0;
   for (const auto& [addr, q] : queues_) n += q.size();

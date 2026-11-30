@@ -1,6 +1,7 @@
 #include "xport/transport.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -956,6 +957,68 @@ Time Transport::PtoBackoff() const {
   const u32 shift = std::min<u32>(pto_count_, 30);
   if (base > (kMaxPto >> shift)) return kMaxPto;
   return base << shift;
+}
+
+Time Transport::NextWakeup() const {
+  Time t = SendReadyAt();
+  const auto earlier = [&t](Time x) {
+    if (x < t) t = x;
+  };
+  // 退避后的 PTO 最长 60 s，但 last_send_t_ 来自调用方，防一手加法溢出成"立刻到期"
+  const auto after = [](Time base, Time d) { return base > kNever - d ? kNever : base + d; };
+
+  // 以下三条与 Tick 的 1) 2) 3) 一一对应，条件必须保持一致
+  if (inflight_pkts_ > 0) earlier(after(last_send_t_, PtoBackoff()));
+  if (ack_pending_) earlier(ack_due_);
+  // flow_blocked_ 只在 SendData 里更新：MAX_DATA 刚到、还没 Tick 时它可能已经过时，
+  // 但 Tick 照样会按它发探测，所以这里也照算——偏早只是一次空 Tick
+  if (flow_blocked_ && inflight_pkts_ == 0) earlier(after(flow_blocked_since_, PtoBackoff()));
+  return t;
+}
+
+bool Transport::SentRoomAvailable() const {
+  if (next_pn_ + kSentSlack - oldest_pn_ <= sent_ring_.size()) return true;
+  if (sent_ring_.size() < sent_ring_max_) return true;  // MakeSentRoom 还能扩容
+  // 已经扩到上限：按 AdvanceOldest 的规则在局部副本上推进，看推进后够不够
+  u64 oldest = oldest_pn_;
+  while (oldest < next_pn_ && !InUse(oldest)) ++oldest;
+  return next_pn_ + kSentSlack - oldest <= sent_ring_.size();
+}
+
+Time Transport::SendReadyAt() const {
+  // 与 SendData 循环第一轮的放行条件逐条对应（第一轮 batch_bytes = 0、包是空的）
+  if (inflight_ + kMaxStreamPayload > Cwnd() && probe_budget_ == 0) return kNever;
+  if (!SentRoomAvailable()) return kNever;
+
+  // 下一段要花多少令牌：重传优先；否则就是 DRR 从 rr_ 起找到的第一个能发的流。
+  // 不能用"最小的那段"或"满包"代替：前者会提前醒来却发不出（空转），
+  // 后者在小消息、低速率下会晚醒一整个满包的时间。
+  u64 need = 0;
+  if (!retransmit_.empty()) {
+    need = std::get<2>(retransmit_.front());
+  } else {
+    const std::size_t cap = std::min<std::size_t>(kMaxStreamPayload, kMaxPayload - kFrameOverhead);
+    for (std::size_t i = 0; i < order_.size(); ++i) {
+      const OutStream& st = out_[order_[(rr_ + i) % order_.size()]];
+      if (st.next_off >= st.data.end()) continue;
+      const u64 n = std::min<u64>(u64(cap), st.data.end() - st.next_off);
+      if (sent_high_water_ + n > flow_max_) continue;
+      need = n;
+      break;
+    }
+    if (need == 0) return kNever;  // 没有能发的新数据：只有 Write 或 MAX_DATA 能改变这一点
+  }
+
+  if (probe_budget_ > 0) return 0;  // PTO 探测包不受 pacing 约束
+  if (!pace_init_ || tokens_ >= double(need)) return 0;
+
+  // 令牌桶按 RefillPacer 的公式线性回填：tokens(T) = tokens_ + rate·(T − last_pace_)
+  const double rate = double(PacingRateBps());
+  if (rate <= 0.0 || double(need) > double(CcBurstBytes())) return kNever;  // 永远攒不够
+  const double wait_us = (double(need) - tokens_) * 1e6 / rate;
+  if (wait_us > 1e12) return kNever;
+  // 向上取整再加 1 µs：RefillPacer 里的浮点累加可能差一点点，正好卡在 need 下面
+  return last_pace_ + Time(std::ceil(wait_us)) + 1;
 }
 
 bool Transport::SendComplete() const {

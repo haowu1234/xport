@@ -22,17 +22,19 @@ fi
 echo "编译器: $CXX"
 mkdir -p build/traces
 
-SRC="src/batch_io.cpp src/bbr.cpp src/bbr3.cpp src/crc32c.cpp src/cc.cpp src/copa.cpp src/packet.cpp src/sim.cpp src/transport.cpp src/udp.cpp"
+SRC="src/batch_io.cpp src/bbr.cpp src/bbr3.cpp src/crc32c.cpp src/cc.cpp src/copa.cpp src/packet.cpp src/poller.cpp src/sim.cpp src/transport.cpp src/udp.cpp"
 
 # Windows 上 socket API 在 ws2_32 里，必须显式链接；POSIX 上不需要额外库
 EXTRA=""
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) EXTRA="-lws2_32" ;;
+  # test_poller 起了 std::thread；glibc 2.34 之前不加 -pthread 会在运行时报错
+  Linux*) EXTRA="-pthread" ;;
 esac
 FLAGS="-std=c++20 -O2 -Iinclude"
 
 # shellcheck disable=SC2086
-$CXX $FLAGS $SRC tests/test_main.cpp tests/test_wire.cpp tests/test_cc.cpp tests/test_copa.cpp tests/test_transport.cpp tests/test_batch_io.cpp tests/test_rate_sample.cpp tests/test_bbr.cpp tests/test_bbr3.cpp -o build/xport_tests $EXTRA
+$CXX $FLAGS $SRC tests/test_main.cpp tests/test_wire.cpp tests/test_cc.cpp tests/test_copa.cpp tests/test_transport.cpp tests/test_batch_io.cpp tests/test_rate_sample.cpp tests/test_bbr.cpp tests/test_bbr3.cpp tests/test_wakeup.cpp tests/test_poller.cpp -o build/xport_tests $EXTRA
 # shellcheck disable=SC2086
 $CXX $FLAGS $SRC apps/xport_demo.cpp -o build/xport_demo $EXTRA
 # shellcheck disable=SC2086
