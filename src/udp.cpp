@@ -226,6 +226,29 @@ bool UdpSocket::SendQueued(Bytes pkt, Time now) {
   return true;
 }
 
+MutBytes UdpSocket::AcquireTx(std::size_t max_len) {
+  // 只有批量路径有常驻发送缓冲可借；逐包路径退回调用方自己的缓冲 + SendQueued。
+  // 队列满（上次 Flush 有剩余）时也不借：槽位 qcount_ 已经越过 txpool_ 末尾
+  if (tx_lent_ || !batch_enabled() || max_len > kMtu || qcount_ >= batch_) return {};
+  tx_lent_ = true;
+  return MutBytes(txpool_.data() + qcount_ * kMtu, max_len);
+}
+
+bool UdpSocket::CommitTx(std::size_t len, Time now) {
+  if (!tx_lent_) return false;
+  tx_lent_ = false;
+  if (len == 0) return true;  // 放弃：槽位本来就没被计入队列
+  if (len > kMtu) {
+    ++send_fail_;
+    return false;
+  }
+  // 报文已经写在槽位里：记长度入队即可，不再 memcpy
+  txlen_[qcount_] = len;
+  ++qcount_;
+  if (qcount_ >= batch_) return Flush(now);
+  return true;
+}
+
 bool UdpSocket::Flush(Time now) {
   if (qcount_ == 0) return true;
   if (!batch_enabled()) {  // 理论上进不来（SendQueued 已经分流），兜底防状态不一致
@@ -289,7 +312,10 @@ bool UdpSocket::Send(Bytes pkt, Time /*now*/) {
   return true;
 }
 
-std::size_t UdpSocket::Recv(Batch* out, Time now) {
+// Recv 与 RecvEach 共用的收包循环；deliver(n, 报文视图) 决定怎么交付。
+// 视图指向 rxpool_ / rxbuf_，只在 deliver 期间有效（下一次 recv 会覆盖）。
+template <class Deliver>
+std::size_t UdpSocket::RecvImpl(Deliver&& deliver) {
   std::size_t n = 0;
   ++poll_calls_;
 
@@ -308,9 +334,7 @@ std::size_t UdpSocket::Recv(Batch* out, Time now) {
     if (got > 0) {
       for (int i = 0; i < got; ++i) {
         if (slots[i].len == 0) continue;  // 0 长度报文对协议无意义
-        if (out->size() < n + 1) out->emplace_back();
-        (*out)[n].data.assign(slots[i].data, slots[i].data + slots[i].len);
-        (*out)[n].at = now;
+        deliver(n, Bytes(slots[i].data, slots[i].len));
         ++n;
         ++recv_;
       }
@@ -346,10 +370,7 @@ std::size_t UdpSocket::Recv(Batch* out, Time now) {
 #endif
     if (r <= 0) break;  // 0 长度报文对协议无意义
 
-    if (out->size() < n + 1) out->emplace_back();
-    // assign 在容量足够时不重新分配，所以稳态下这条路径零 malloc
-    (*out)[n].data.assign(rxbuf_.data(), rxbuf_.data() + r);
-    (*out)[n].at = now;
+    deliver(n, Bytes(rxbuf_.data(), std::size_t(r)));
     ++n;
     ++recv_;
   }
@@ -357,6 +378,21 @@ std::size_t UdpSocket::Recv(Batch* out, Time now) {
   // 已经计入 recv_syscalls_——这正是"轮询比批量更贵"的量化来源。
   if (n == 0) ++empty_polls_;
   return n;
+}
+
+std::size_t UdpSocket::Recv(Batch* out, Time now) {
+  return RecvImpl(
+      [out, now](std::size_t n, Bytes pkt) {
+        if (out->size() < n + 1) out->emplace_back();
+        // assign 在容量足够时不重新分配，所以稳态下这条路径零 malloc
+        (*out)[n].data.assign(pkt.begin(), pkt.end());
+        (*out)[n].at = now;
+      });
+}
+
+std::size_t UdpSocket::RecvEach(RxSink sink, Time now) {
+  // 零拷贝：报文直接从批量落地缓冲交给回调，不再拷进 Batch
+  return RecvImpl([sink, now](std::size_t, Bytes pkt) { sink.fn(sink.ctx, pkt, now); });
 }
 
 }  // namespace xport

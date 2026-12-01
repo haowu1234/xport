@@ -62,6 +62,9 @@ struct DpdkConfig {
   // 网卡（或 virtio 对端）支持 UDP 校验和 offload 时交给它做，不支持就退回软件计算。
   // 发送只填伪头部分和；接收信任 RX_L4_CKSUM_GOOD / NONE，BAD 丢弃计数，UNKNOWN 才软件验。
   bool checksum_offload = true;
+  // 零拷贝发送：Transport 直接把报文编进 mbuf（AcquireTx / CommitTx）。false = 一律拷贝，
+  // 只用于 A/B 对照
+  bool zero_copy_tx = true;
 };
 
 class DpdkEndpoint final : public IoEndpoint {
@@ -75,7 +78,12 @@ class DpdkEndpoint final : public IoEndpoint {
   // 攒进 tx 队列，满 burst 自动发；一轮结束必须 FlushSend，否则尾包压在队列里。
   bool SendQueued(Bytes pkt, Time now) override;
   bool FlushSend(Time now) override;
+  // 零拷贝发送：借出一个 mbuf 的载荷区（帧头之后），CommitTx 时补帧头、挂进 tx 队列
+  MutBytes AcquireTx(std::size_t max_len) override;
+  bool CommitTx(std::size_t len, Time now) override;
   std::size_t Recv(Batch* out, Time now) override;
+  // 零拷贝：载荷视图直接指向 mbuf，回调返回后才释放
+  std::size_t RecvEach(RxSink sink, Time now) override;
 
   Time Now() override { return MonotonicUs(); }
   bool ok() const override { return started_; }
@@ -106,6 +114,9 @@ class DpdkEndpoint final : public IoEndpoint {
   DpdkEndpoint() = default;
   // 申请 mbuf、编码一帧、挂进 tx 队列。失败已计数。
   bool Enqueue(Bytes pkt);
+  bool FinishFrame(rte_mbuf* m, std::size_t payload_len);
+  template <class Deliver>
+  std::size_t RecvImpl(Deliver&& deliver);
 
   u16 port_ = 0;
   bool configured_ = false;  // 析构时据此决定要不要 close：失败路径上可能只走到一半
@@ -119,6 +130,8 @@ class DpdkEndpoint final : public IoEndpoint {
   u16 ip_id_ = 0;
 
   std::vector<rte_mbuf*> txq_;  // 待发队列，容量 = burst_
+  rte_mbuf* pending_tx_ = nullptr;  // AcquireTx 借出、还没 CommitTx 的那个
+  bool zero_copy_tx_ = true;
   std::size_t qcount_ = 0;
   std::vector<rte_mbuf*> rxv_;  // rx_burst 的落地数组
   std::vector<u8> scratch_;     // 多段 mbuf 线性化用（单段时不用）

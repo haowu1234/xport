@@ -144,6 +144,8 @@ struct Opts {
   CcAlgo algo = CcAlgo::kCubic;
   bool udp_checksum = true;
   bool offload = true;
+  bool copy_rx = false;  // true = 走 Recv 拷进 Batch 的旧路径（A/B 对照）
+  bool copy_tx = false;  // true = 发包不借 mbuf，拷贝进去（A/B 对照）
   bool verify = true;
   std::size_t burst = 32;
   double raw_s = 2.0;
@@ -267,10 +269,16 @@ Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
     now = MonotonicUs() - t0;
     tx.Tick(now);
     rx.Tick(now);
-    const std::size_t n1 = a.Recv(&ba, now);
-    for (std::size_t i = 0; i < n1; ++i) tx.OnPacket(Bytes(ba[i].data), now);
-    const std::size_t n2 = b.Recv(&bb, now);
-    for (std::size_t i = 0; i < n2; ++i) rx.OnPacket(Bytes(bb[i].data), now);
+    if (o.copy_rx) {
+      const std::size_t n1 = a.Recv(&ba, now);
+      for (std::size_t i = 0; i < n1; ++i) tx.OnPacket(Bytes(ba[i].data), now);
+      const std::size_t n2 = b.Recv(&bb, now);
+      for (std::size_t i = 0; i < n2; ++i) rx.OnPacket(Bytes(bb[i].data), now);
+    } else {
+      // 零拷贝：报文直接从 mbuf 解析，回调返回后 mbuf 才释放
+      tx.PollRecv(now);
+      rx.PollRecv(now);
+    }
     for (int k = 0; k < o.streams; ++k) {
       for (;;) {
         Bytes v = rx.Peek(sids[std::size_t(k)]);
@@ -322,6 +330,8 @@ int Usage() {
       "  --cc ALGO        cubic|reno|bbr|bbr2|bbr3|copa，默认 cubic\n"
       "  --no-csum        不算 UDP 校验和（A/B 对照，测校验和成本）\n"
       "  --no-offload     设备支持也不用校验和 offload，一律软件算（A/B 对照）\n"
+      "  --copy-rx        收包先拷进 Batch 再交给协议（旧路径，A/B 对照零拷贝）\n"
+      "  --copy-tx        发包不借 mbuf，先编在本地缓冲再拷进去（A/B 对照零拷贝）\n"
       "  --noverify       不做数据校验哈希（测纯协议吞吐）\n"
       "  --burst N        rx/tx burst 大小，默认 32\n"
       "  --raw S          裸端点基准时长（秒），0 = 跳过，默认 2\n"
@@ -349,6 +359,8 @@ int main(int argc, char** argv) {
     else if (a == "--window" && has) o.window = u64(std::atof(argv[++i]) * 1048576.0);
     else if (a == "--no-csum") o.udp_checksum = false;
     else if (a == "--no-offload") o.offload = false;
+    else if (a == "--copy-rx") o.copy_rx = true;
+    else if (a == "--copy-tx") o.copy_tx = true;
     else if (a == "--noverify") o.verify = false;
     else if (a == "--burst" && has) o.burst = std::size_t(std::atoi(argv[++i]));
     else if (a == "--raw" && has) o.raw_s = std::atof(argv[++i]);
@@ -391,6 +403,7 @@ int main(int argc, char** argv) {
     ca.burst = o.burst;
     ca.udp_checksum = o.udp_checksum;
     ca.checksum_offload = o.offload;
+    ca.zero_copy_tx = !o.copy_tx;
     DpdkConfig cb = ca;
     cb.device = o.dev_b;
     cb.local_ip = ca.peer_ip;

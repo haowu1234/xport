@@ -137,3 +137,65 @@ TEST(BatchSendRespectsOversizedPacket) {
   (void)p.a->SendQueued(Bytes(big), p.a->Now());
   CHECK_EQ(p.a->queued(), 0u);  // 没有被塞进批量队列
 }
+
+TEST(RecvEachMatchesRecvBothPaths) {
+  // 零拷贝接收（视图指向批量落地缓冲 / 单包缓冲）交付的内容必须与 Recv 拷贝出来的一致，
+  // 而且报文边界、顺序都不能变。批量和逐包两条路径都要覆盖。
+  for (bool use_batch : {true, false}) {
+    Pair p(use_batch);
+    CHECK(p.ok);
+    if (!p.ok) continue;
+    std::vector<std::vector<u8>> sent;
+    for (int i = 0; i < 50; ++i) {
+      std::vector<u8> pkt(std::size_t(1 + (i * 37) % 1300));  // 长度各不相同
+      for (std::size_t k = 0; k < pkt.size(); ++k) pkt[k] = u8(i * 31 + int(k));
+      CHECK(p.a->Send(Bytes(pkt)));
+      sent.push_back(pkt);
+    }
+
+    std::vector<std::vector<u8>> got;
+    const RxSink sink{&got, [](void* ctx, Bytes pkt, Time) {
+                        static_cast<std::vector<std::vector<u8>>*>(ctx)->emplace_back(pkt.begin(),
+                                                                                      pkt.end());
+                      }};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (got.size() < sent.size() && std::chrono::steady_clock::now() < deadline) {
+      if (p.b->RecvEach(sink, p.b->Now()) == 0) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
+    }
+    CHECK_EQ(got.size(), sent.size());
+    CHECK(got == sent);  // 回环上 UDP 不乱序
+  }
+}
+
+TEST(UdpAcquireCommitSendsInPlace) {
+  Pair p(true);
+  CHECK(p.ok);
+  if (!p.ok || !p.a->batch_enabled()) return;  // 平台不支持批量时 AcquireTx 本来就借不到
+
+  MutBytes b1 = p.a->AcquireTx(100);
+  CHECK_EQ(b1.size(), std::size_t(100));
+  CHECK(p.a->AcquireTx(100).empty());  // 同一时刻只借一块
+  for (std::size_t i = 0; i < 100; ++i) b1[i] = u8(i);
+  CHECK(p.a->CommitTx(100, p.a->Now()));
+
+  MutBytes b2 = p.a->AcquireTx(50);
+  CHECK(!b2.empty());
+  CHECK(p.a->CommitTx(0, p.a->Now()));  // 放弃：什么都不发
+  CHECK(p.a->AcquireTx(kMtu + 1).empty());
+
+  MutBytes b3 = p.a->AcquireTx(3);
+  CHECK(!b3.empty());
+  b3[0] = 7, b3[1] = 8, b3[2] = 9;
+  CHECK(p.a->CommitTx(3, p.a->Now()));
+  CHECK(p.a->FlushSend(p.a->Now()));
+
+  Batch got;
+  CHECK_EQ(DrainUntil(*p.b, &got, 2), std::size_t(2));
+  if (got.size() == 2) {
+    CHECK_EQ(got[0].data.size(), std::size_t(100));
+    CHECK_EQ(got[0].data[99], u8(99));
+    CHECK(got[1].data == std::vector<u8>({7, 8, 9}));
+  }
+}

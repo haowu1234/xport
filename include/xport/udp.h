@@ -43,6 +43,7 @@ class UdpSocket final : public IoEndpoint {
   bool Send(Bytes pkt, Time now) override;
   bool Send(Bytes pkt) { return Send(pkt, MonotonicUs()); }  // 便利重载
   std::size_t Recv(Batch* out, Time now) override;
+  std::size_t RecvEach(RxSink sink, Time now) override;  // 零拷贝：视图指向批量落地缓冲
 
   // 把报文排进发送队列，攒满一批再发。队列满时自动 Flush。
   // 批量不可用时退化为直接 Send，语义与 Send 完全一致。
@@ -51,6 +52,10 @@ class UdpSocket final : public IoEndpoint {
   // 否则尾部报文会一直压在队列里——这是批量化最容易踩的坑。
   bool Flush(Time now);
   bool FlushSend(Time now) override { return Flush(now); }
+  // 零拷贝发送：借出批量发送缓冲里的下一个槽位，调用方直接把报文写进去。
+  // 批量不可用或队列已满时借不到（返回空），调用方走 SendQueued。
+  MutBytes AcquireTx(std::size_t max_len) override;
+  bool CommitTx(std::size_t len, Time now) override;
   std::size_t queued() const { return qcount_; }
 
   // 实际生效的批量后端名（"sendmsg_x" / "recvmmsg" / "single"），用于如实报告
@@ -70,6 +75,8 @@ class UdpSocket final : public IoEndpoint {
 
  private:
   UdpSocket() = default;
+  template <class Deliver>
+  std::size_t RecvImpl(Deliver&& deliver);
 
   long long fd_ = -1;
   u16 bound_port_ = 0;
@@ -84,6 +91,7 @@ class UdpSocket final : public IoEndpoint {
   std::vector<u8> rxpool_;   // 接收批量的落地缓冲，同样按 kMtu 切片
   std::vector<std::size_t> txlen_;  // 队列中各报文的长度
   std::size_t qcount_ = 0;          // 当前排队的报文数
+  bool tx_lent_ = false;            // AcquireTx 借出了槽位 qcount_，还没 CommitTx
   char err_[128] = {};
 };
 
