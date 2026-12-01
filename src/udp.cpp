@@ -54,6 +54,10 @@ Time MonotonicUs() {
 
 namespace {
 
+// 一次批量 syscall 最多处理的报文数：batch_io 各平台实现的上限，也是 Flush / Recv 栈上
+// slots 的大小。batch_ 在 Open 里钳到这里——再大也不会少 syscall，反而让 Flush 一次发不完。
+constexpr std::size_t kMaxBatch = 64;
+
 #ifdef _WIN32
 // Winsock 初始化必须是进程级一次性的。用函数内静态对象保证只跑一次，
 // 也顺带保证在 DLL 卸载前完成清理。
@@ -79,6 +83,8 @@ UdpSocket::~UdpSocket() {
 std::unique_ptr<UdpSocket> UdpSocket::Open(const UdpConfig& cfg, std::string* err) {
   auto self = std::unique_ptr<UdpSocket>(new UdpSocket());
   self->batch_ = cfg.batch ? cfg.batch : 32;
+  // 以前不钳：batch > 64 时 Flush 只发前 64 个，其余被清出队列，没发也没记 send_fail
+  if (self->batch_ > kMaxBatch) self->batch_ = kMaxBatch;
   // 比 MTU 略大：真实链路上偶尔会有对方发的超大包（比如误配 jumbo），
   // 缓冲太小会被截断成"看似合法的短包"，那是最难查的一类问题。
   self->rxbuf_.resize(kMtu * 4);
@@ -258,8 +264,8 @@ bool UdpSocket::Flush(Time now) {
     return true;
   }
 
-  batch::Slot slots[64];
-  const unsigned n = unsigned(qcount_ < 64 ? qcount_ : 64);
+  batch::Slot slots[kMaxBatch];
+  const unsigned n = unsigned(qcount_ < kMaxBatch ? qcount_ : kMaxBatch);  // batch_ 已钳，兜底
   for (unsigned i = 0; i < n; ++i) {
     slots[i].data = txpool_.data() + i * kMtu;
     slots[i].len = txlen_[i];
@@ -326,8 +332,8 @@ std::size_t UdpSocket::RecvImpl(Deliver&& deliver) {
   // 批量路径：一次 syscall 取回最多 batch_ 个报文。
   // 失败（含平台不支持）直接落到下面的逐包循环，不返回错误。
   if (want_batch_ && batch::Probe().recv && !rxpool_.empty()) {
-    batch::Slot slots[64];
-    const unsigned want = unsigned(batch_ < 64 ? batch_ : 64);
+    batch::Slot slots[kMaxBatch];
+    const unsigned want = unsigned(batch_ < kMaxBatch ? batch_ : kMaxBatch);
     for (unsigned i = 0; i < want; ++i) {
       slots[i].data = rxpool_.data() + i * kMtu;
       slots[i].len = 0;

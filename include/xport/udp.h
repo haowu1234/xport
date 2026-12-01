@@ -24,7 +24,7 @@ struct UdpConfig {
   u16 peer_port = 0;
   int rcvbuf_bytes = 4 << 20;
   int sndbuf_bytes = 4 << 20;
-  std::size_t batch = 32;  // 一次 Recv 最多取多少个报文
+  std::size_t batch = 32;  // 一次批量收发最多多少个报文；上限 64（单次批量 syscall 的上限）
   // 批量收发（Linux sendmmsg / macOS sendmsg_x）。平台不支持或运行时探测失败会自动
   // 回退到逐包路径，所以打开它是安全的。设 false 可做 A/B 对照。
   bool use_batch = true;

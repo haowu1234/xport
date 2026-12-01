@@ -24,9 +24,10 @@ struct Pair {
   std::unique_ptr<UdpSocket> a, b;
   bool ok = false;
 
-  explicit Pair(bool use_batch) {
+  explicit Pair(bool use_batch, std::size_t batch = 32) {
     UdpConfig ca;
     ca.use_batch = use_batch;
+    ca.batch = batch;
     UdpConfig cb = ca;
     std::string err;
     a = UdpSocket::Open(ca, &err);
@@ -309,4 +310,21 @@ TEST(BatchFlushShortWriteCountsEachPacketOnce) {
   CHECK_EQ(t.s->sent() + t.s->send_fail(), kCount);
   CHECK_EQ(t.Drain(), 0u);
 #endif
+}
+
+TEST(BatchLargerThanSyscallLimitDeliversAll) {
+  // 一次批量 syscall 最多 64 个，UdpConfig::batch 却没有上限。以前 batch > 64 时
+  // Flush 只发前 64 个，其余被直接清出队列：没发出去，也没记 send_fail。
+  const std::size_t kCount = 100;
+  Pair p(/*use_batch=*/true, /*batch=*/kCount);
+  if (!p.ok || !p.a->batch_enabled()) return;
+  for (std::size_t i = 0; i < kCount; ++i) {
+    std::vector<u8> pkt(64, u8(i));
+    CHECK(p.a->SendQueued(Bytes(pkt), p.a->Now()));
+  }
+  CHECK(p.a->Flush(p.a->Now()));
+  CHECK_EQ(p.a->sent(), kCount);
+  CHECK_EQ(p.a->send_fail(), 0u);
+  Batch got;
+  CHECK_EQ(DrainUntil(*p.b, &got, kCount), kCount);
 }
