@@ -54,6 +54,10 @@ Time MonotonicUs() {
 
 namespace {
 
+// 一次批量 syscall 最多处理的报文数：batch_io 各平台实现的上限，也是 Flush / Recv 栈上
+// slots 的大小。batch_ 在 Open 里钳到这里——再大也不会少 syscall，反而让 Flush 一次发不完。
+constexpr std::size_t kMaxBatch = 64;
+
 #ifdef _WIN32
 // Winsock 初始化必须是进程级一次性的。用函数内静态对象保证只跑一次，
 // 也顺带保证在 DLL 卸载前完成清理。
@@ -79,6 +83,8 @@ UdpSocket::~UdpSocket() {
 std::unique_ptr<UdpSocket> UdpSocket::Open(const UdpConfig& cfg, std::string* err) {
   auto self = std::unique_ptr<UdpSocket>(new UdpSocket());
   self->batch_ = cfg.batch ? cfg.batch : 32;
+  // 以前不钳：batch > 64 时 Flush 只发前 64 个，其余被清出队列，没发也没记 send_fail
+  if (self->batch_ > kMaxBatch) self->batch_ = kMaxBatch;
   // 比 MTU 略大：真实链路上偶尔会有对方发的超大包（比如误配 jumbo），
   // 缓冲太小会被截断成"看似合法的短包"，那是最难查的一类问题。
   self->rxbuf_.resize(kMtu * 4);
@@ -218,6 +224,7 @@ const char* UdpSocket::batch_backend() const {
 bool UdpSocket::SendQueued(Bytes pkt, Time now) {
   if (!batch_enabled() || pkt.size() > kMtu) return Send(pkt, now);
 
+  // 这里 qcount_ < batch_ 恒成立：攒满就 Flush，而 Flush 之后队列一定为空（见 Flush）。
   std::memcpy(txpool_.data() + qcount_ * kMtu, pkt.data(), pkt.size());
   txlen_[qcount_] = pkt.size();
   ++qcount_;
@@ -228,7 +235,8 @@ bool UdpSocket::SendQueued(Bytes pkt, Time now) {
 
 MutBytes UdpSocket::AcquireTx(std::size_t max_len) {
   // 只有批量路径有常驻发送缓冲可借；逐包路径退回调用方自己的缓冲 + SendQueued。
-  // 队列满（上次 Flush 有剩余）时也不借：槽位 qcount_ 已经越过 txpool_ 末尾
+  // qcount_ >= batch_ 不会出现（攒满就 Flush，Flush 之后队列为空），留作防御：
+  // 借出的槽位 qcount_ 必须落在 txpool_ 之内
   if (tx_lent_ || !batch_enabled() || max_len > kMtu || qcount_ >= batch_) return {};
   tx_lent_ = true;
   return MutBytes(txpool_.data() + qcount_ * kMtu, max_len);
@@ -256,39 +264,41 @@ bool UdpSocket::Flush(Time now) {
     return true;
   }
 
-  batch::Slot slots[64];
-  const unsigned n = unsigned(qcount_ < 64 ? qcount_ : 64);
+  batch::Slot slots[kMaxBatch];
+  const unsigned n = unsigned(qcount_ < kMaxBatch ? qcount_ : kMaxBatch);  // batch_ 已钳，兜底
   for (unsigned i = 0; i < n; ++i) {
     slots[i].data = txpool_.data() + i * kMtu;
     slots[i].len = txlen_[i];
     slots[i].capacity = kMtu;
   }
 
+  // 不管这一批发出去多少，Flush 之后队列都是空的：内核没收下的不留着重试。
+  //   * 留着就会越界：攒满触发的 Flush 若一个都没发出去（EAGAIN 被归一化成 0），队列仍是满的，
+  //     下一次 SendQueued 就写到 txpool_ / txlen_ 末尾之外；
+  //   * 重试只会把背压藏起来，拥塞控制看不到。和 Send、DpdkEndpoint 一样当作链路丢包，
+  //     交给上层的丢包恢复（IoEndpoint 的约定）。以前留着重试、同时又记了 send_fail，
+  //     同一个包补发成功后既算发又算丢。
+  qcount_ = 0;
+
   ++send_syscalls_;
   const int done = batch::Send(fd_, slots, n);
   if (done < 0) {
-    // 批量失败就逐包补发：发送失败是正常的丢包源，但不能整批静默丢掉
-    ++send_fail_;
+    // 批量接口本身出错（不是缓冲满）就逐包补发，不能整批静默丢掉。
+    // 每包各自记 sent / send_fail；send_fail 数的是丢掉的报文，失败的这次调用不另算。
     std::snprintf(err_, sizeof err_, "批量发送失败，已回退逐包");
     bool all = true;
     for (unsigned i = 0; i < n; ++i) {
       if (!Send(Bytes(txpool_.data() + i * kMtu, txlen_[i]), now)) all = false;
     }
-    qcount_ = 0;
     return all;
   }
 
   sent_ += u64(done);
-  // 内核只收了前 done 个：把剩下的往前挪，下次再发。
-  // 不挪的话这些报文会被下一批覆盖，表现为随机丢包，极难查。
-  const unsigned left = n - unsigned(done);
-  if (left > 0) {
-    std::memmove(txpool_.data(), txpool_.data() + unsigned(done) * kMtu, left * kMtu);
-    for (unsigned i = 0; i < left; ++i) txlen_[i] = txlen_[unsigned(done) + i];
-    send_fail_ += left;  // 没发出去的等价于本地丢弃，交给上层的丢包恢复
-  }
-  qcount_ = left;
-  return done > 0;
+  if (unsigned(done) >= n) return true;
+  // 发送缓冲满，内核只收下前 done 个（可能是 0）：剩下的就地丢弃，每包记一次。
+  send_fail_ += n - unsigned(done);
+  std::snprintf(err_, sizeof err_, "发送缓冲满，一批 %u 个只发出 %d 个", n, done);
+  return false;
 }
 
 bool UdpSocket::Send(Bytes pkt, Time /*now*/) {
@@ -322,8 +332,8 @@ std::size_t UdpSocket::RecvImpl(Deliver&& deliver) {
   // 批量路径：一次 syscall 取回最多 batch_ 个报文。
   // 失败（含平台不支持）直接落到下面的逐包循环，不返回错误。
   if (want_batch_ && batch::Probe().recv && !rxpool_.empty()) {
-    batch::Slot slots[64];
-    const unsigned want = unsigned(batch_ < 64 ? batch_ : 64);
+    batch::Slot slots[kMaxBatch];
+    const unsigned want = unsigned(batch_ < kMaxBatch ? batch_ : kMaxBatch);
     for (unsigned i = 0; i < want; ++i) {
       slots[i].data = rxpool_.data() + i * kMtu;
       slots[i].len = 0;

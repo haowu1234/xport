@@ -7,6 +7,14 @@
 #include "xport/batch_io.h"
 #include "xport/udp.h"
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <cerrno>
+#endif
+
 using namespace xport;
 
 namespace {
@@ -16,9 +24,10 @@ struct Pair {
   std::unique_ptr<UdpSocket> a, b;
   bool ok = false;
 
-  explicit Pair(bool use_batch) {
+  explicit Pair(bool use_batch, std::size_t batch = 32) {
     UdpConfig ca;
     ca.use_batch = use_batch;
+    ca.batch = batch;
     UdpConfig cb = ca;
     std::string err;
     a = UdpSocket::Open(ca, &err);
@@ -48,6 +57,55 @@ std::size_t DrainUntil(UdpSocket& s, Batch* out, std::size_t want, int wait_ms =
   }
   return total;
 }
+
+#ifndef _WIN32
+// 发送缓冲满（EAGAIN）在 UDP 回环上造不出来：Linux 的 loopback_xmit 会立刻 skb_orphan
+// 归还发送配额，macOS 的 UDP 根本不在发送缓冲里排队。所以把 UdpSocket 底下的 fd 换成
+// 一个 AF_UNIX 数据报 socket，并让对端一个都不读：它的配额要等对端 recv 才归还，
+// 塞满之后再发就必然失败（Linux 为 EAGAIN，macOS 为 ENOBUFS），腾出 k 个就只收下约 k 个。
+// 走的仍是真实的 sendmmsg / sendmsg_x，不需要在库里留测试钩子。
+constexpr std::size_t kStuffLen = 100;  // 填充报文和测试报文同长，腾出的配额才按个数对得上
+
+struct StuffedSocket {
+  std::unique_ptr<UdpSocket> s;
+  int peer = -1;           // 不读的那一端
+  std::size_t filler = 0;  // 塞满时一共进去了多少个填充报文
+  bool ok = false;
+
+  explicit StuffedSocket(std::size_t batch) {
+    UdpConfig c;
+    c.batch = batch;
+    std::string err;
+    s = UdpSocket::Open(c, &err);
+    if (!s || !s->batch_enabled()) return;
+    int sv[2];
+    if (::socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) return;
+    peer = sv[1];
+    ::fcntl(sv[0], F_SETFL, ::fcntl(sv[0], F_GETFL, 0) | O_NONBLOCK);
+    int small = 4096;  // 缩小缓冲，几个报文就满
+    ::setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof small);
+    ::setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    u8 junk[kStuffLen] = {};
+    while (filler < 100000 && ::send(sv[0], junk, sizeof junk, 0) > 0) ++filler;
+    const int e = errno;
+    const bool full = filler > 0 && (e == EAGAIN || e == EWOULDBLOCK || e == ENOBUFS);
+    // dup2 原子地关掉原来的 UDP socket，让同一个 fd 号指向 sv[0]；O_NONBLOCK 随文件描述跟过去
+    ok = full && ::dup2(sv[0], int(s->native_handle())) >= 0;
+    ::close(sv[0]);
+  }
+  ~StuffedSocket() {
+    if (peer >= 0) ::close(peer);
+  }
+
+  // 让对端收走最多 k 个报文，返回实际收走的个数
+  std::size_t Drain(std::size_t k = ~std::size_t(0)) {
+    u8 buf[kMtu];
+    std::size_t n = 0;
+    while (n < k && ::recv(peer, buf, sizeof buf, MSG_DONTWAIT) > 0) ++n;
+    return n;
+  }
+};
+#endif
 
 }  // namespace
 
@@ -198,4 +256,75 @@ TEST(UdpAcquireCommitSendsInPlace) {
     CHECK_EQ(got[0].data[99], u8(99));
     CHECK(got[1].data == std::vector<u8>({7, 8, 9}));
   }
+}
+
+TEST(BatchFlushWouldBlockLeavesQueueEmpty) {
+#ifndef _WIN32
+  const std::size_t kBatch = 8;
+  StuffedSocket t(kBatch);
+  if (!t.ok) return;  // 平台不支持批量，或造不出缓冲满：跳过
+  const std::vector<u8> pkt(kStuffLen, 0xAB);
+
+  // 第 kBatch 个触发 Flush，而对端一个也收不下：
+  //   Linux 上 sendmmsg 报 EAGAIN，batch::Send 归一化成 0；
+  //   macOS 上 sendmsg_x 报 ENOBUFS，走逐包兜底。
+  for (std::size_t i = 0; i + 1 < kBatch; ++i) CHECK(t.s->SendQueued(Bytes(pkt), t.s->Now()));
+  CHECK(!t.s->SendQueued(Bytes(pkt), t.s->Now()));  // 这个包没发出去，必须如实报告
+
+  // 以前返回 0 时整批留在队列里，queued() == kBatch：下一次 SendQueued 写到
+  // txpool_ / txlen_ 末尾之外（堆越界）。没发出去的报文必须当场按本地丢包处理。
+  CHECK_EQ(t.s->queued(), 0u);
+  if (t.s->queued() >= kBatch) return;  // 旧实现再排一个就是越界写，到此为止
+
+  CHECK(t.s->SendQueued(Bytes(pkt), t.s->Now()));
+  CHECK(!t.s->Flush(t.s->Now()));
+  CHECK_EQ(t.s->queued(), 0u);
+  // 每个报文恰好记一次：要么 sent，要么 send_fail。以前批量失败本身还会额外记一次 send_fail
+  CHECK_EQ(t.s->sent(), 0u);
+  CHECK_EQ(t.s->send_fail(), kBatch + 1);
+  CHECK_EQ(t.Drain(), t.filler);  // 对端只有填充报文
+#endif
+}
+
+TEST(BatchFlushShortWriteCountsEachPacketOnce) {
+#ifndef _WIN32
+  StuffedSocket t(/*batch=*/32);
+  if (!t.ok) return;
+  const std::size_t kFreed = t.Drain(2);  // 只腾出约 2 个位置：下一次批量发送只能收下一部分
+  CHECK_EQ(kFreed, 2u);
+
+  const std::size_t kCount = 6;  // 少于 batch，不会自动 Flush
+  for (std::size_t i = 0; i < kCount; ++i) {
+    std::vector<u8> pkt(kStuffLen, u8(0xC0 + i));
+    CHECK(t.s->SendQueued(Bytes(pkt), t.s->Now()));
+  }
+  CHECK(!t.s->Flush(t.s->Now()));  // 有报文没发出去
+  CHECK(t.s->sent() < kCount);
+  // 内核没收下的不留在队列里等重试：以前留着，同时又记了 send_fail
+  CHECK_EQ(t.s->queued(), 0u);
+  CHECK_EQ(t.s->sent() + t.s->send_fail(), kCount);
+  CHECK_EQ(t.Drain(), t.filler - kFreed + t.s->sent());
+
+  // 对端已经清空。再 Flush 不能把记过丢的报文补发出去——以前会，于是同一个包既记丢又记发
+  CHECK(t.s->Flush(t.s->Now()));
+  CHECK_EQ(t.s->sent() + t.s->send_fail(), kCount);
+  CHECK_EQ(t.Drain(), 0u);
+#endif
+}
+
+TEST(BatchLargerThanSyscallLimitDeliversAll) {
+  // 一次批量 syscall 最多 64 个，UdpConfig::batch 却没有上限。以前 batch > 64 时
+  // Flush 只发前 64 个，其余被直接清出队列：没发出去，也没记 send_fail。
+  const std::size_t kCount = 100;
+  Pair p(/*use_batch=*/true, /*batch=*/kCount);
+  if (!p.ok || !p.a->batch_enabled()) return;
+  for (std::size_t i = 0; i < kCount; ++i) {
+    std::vector<u8> pkt(64, u8(i));
+    CHECK(p.a->SendQueued(Bytes(pkt), p.a->Now()));
+  }
+  CHECK(p.a->Flush(p.a->Now()));
+  CHECK_EQ(p.a->sent(), kCount);
+  CHECK_EQ(p.a->send_fail(), 0u);
+  Batch got;
+  CHECK_EQ(DrainUntil(*p.b, &got, kCount), kCount);
 }
