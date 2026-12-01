@@ -143,6 +143,7 @@ struct Opts {
   u64 window = 4ull << 20;
   CcAlgo algo = CcAlgo::kCubic;
   bool udp_checksum = true;
+  bool verify = true;
   std::size_t burst = 32;
   double raw_s = 2.0;
   double limit_s = 60.0;
@@ -269,7 +270,7 @@ Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
       for (;;) {
         Bytes v = rx.Peek(sids[std::size_t(k)]);
         if (v.empty()) break;
-        got_hash[std::size_t(k)].Update(v);
+        if (o.verify) got_hash[std::size_t(k)].Update(v);
         counts[std::size_t(k)] += v.size();
         rx.Consume(sids[std::size_t(k)], v.size());
       }
@@ -282,7 +283,9 @@ Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
   for (int k = 0; k < o.streams; ++k) {
     delivered += counts[std::size_t(k)];
     if (counts[std::size_t(k)] != payloads[std::size_t(k)].size()) all = false;
-    if (got_hash[std::size_t(k)].Final() != want_hash[std::size_t(k)].Final()) hash_ok = false;
+    if (o.verify && got_hash[std::size_t(k)].Final() != want_hash[std::size_t(k)].Final()) {
+      hash_ok = false;
+    }
   }
   const Stats& st = tx.stats();
   r.wall_ms = double(wall) / 1000.0;
@@ -313,6 +316,7 @@ int Usage() {
       "  --window MB      流控/接收窗口，默认 4\n"
       "  --cc ALGO        cubic|reno|bbr|bbr2|bbr3|copa，默认 cubic\n"
       "  --no-csum        不算 UDP 校验和（A/B 对照，测校验和成本）\n"
+      "  --noverify       不做数据校验哈希（测纯协议吞吐）\n"
       "  --burst N        rx/tx burst 大小，默认 32\n"
       "  --raw S          裸端点基准时长（秒），0 = 跳过，默认 2\n"
       "  --limit S        单次超时（秒），默认 60\n",
@@ -338,6 +342,7 @@ int main(int argc, char** argv) {
     else if (a == "--streams" && has) o.streams = std::max(1, std::atoi(argv[++i]));
     else if (a == "--window" && has) o.window = u64(std::atof(argv[++i]) * 1048576.0);
     else if (a == "--no-csum") o.udp_checksum = false;
+    else if (a == "--noverify") o.verify = false;
     else if (a == "--burst" && has) o.burst = std::size_t(std::atoi(argv[++i]));
     else if (a == "--raw" && has) o.raw_s = std::atof(argv[++i]);
     else if (a == "--limit" && has) o.limit_s = std::atof(argv[++i]);
