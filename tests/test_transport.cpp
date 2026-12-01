@@ -362,6 +362,41 @@ TEST(AppLimitedSenderKeepsCwndBounded) {
   CHECK_EQ(r.Got(sid).size(), 1900u * 1400u);  // 数据照常送达
 }
 
+TEST(MicrosecondRttIsNotPacingLocked) {
+  // 10 µs RTT、10 Gbps：pacing 若按 100 µs 的 SRTT 下限算速率，在途只有窗口的两成，
+  // 慢启动的"用了一半以上"判据永远不成立，cwnd 停在初始值附近不涨，吞吐被锁在
+  // cwnd / 100 µs × 2。修复前同一场景 goodput 2.9 Gbps、cwnd 停在 19 KB；
+  // 修复后 9.2 Gbps（链路的 92%）。
+  // 带宽取 10 Gbps 而不是更高：SimLink 的串行化时间按整微秒取整（sim.cpp），
+  // 1400 B 包在 40 Gbps 下 0.28 µs 会舍成 0，链路等于不限速。
+  LinkParams p;
+  p.delay_us = 5;
+  p.bandwidth_mbps = 10'000;
+  TransportConfig cfg;
+  cfg.initial_max_data = 64ull << 20;
+  cfg.recv_window_bytes = 64ull << 20;
+  Rig r(p, cfg);
+  const u32 sid = r.a.OpenStream();
+  const auto data = MakeData(16u << 20, 11);
+  r.a.Write(sid, Bytes(data));
+
+  std::vector<u8> pkt;
+  Time now = 0;
+  for (; now < 200'000 && !r.a.SendComplete(); ++now) {
+    r.a.Tick(now);
+    r.b.Tick(now);
+    while (r.link.Poll(1, &pkt, now)) r.a.OnPacket(Bytes(pkt), now);
+    while (r.link.Poll(2, &pkt, now)) r.b.OnPacket(Bytes(pkt), now);
+    r.Drain();
+  }
+  CHECK(r.a.SendComplete());
+  CHECK(r.got.size() == 1 && r.got[0] == data);
+  const double gbps = double(data.size()) * 8.0 / double(now) / 1000.0;
+  std::printf("    goodput %.1f Gbps, cwnd %.0f KB, %llu us\n", gbps,
+              double(r.a.Cwnd()) / 1024.0, (unsigned long long)now);
+  CHECK(gbps > 6.0);
+}
+
 // ---- PTO（RFC 9002 §6.2）----
 
 namespace {
