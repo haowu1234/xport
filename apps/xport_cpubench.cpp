@@ -180,6 +180,31 @@ int main(int argc, char** argv) {
     rx_ns = std::min(rx_ns, NsPerIter(t0, t1, kRxIters));
   }
 
+  // ---- 3b. 接收路径 + 回 ACK：每 2 包 Tick 一次，让 ACK 真的生成出来 ----
+  // 上面那组刻意不发 ACK，于是"接收位图已满时生成 ACK"的成本从没被测到过——
+  // 不丢包时位图（16384 位）是一整段连续 1，逐位扫描它曾占掉 DPDK 后端约三分之一的 CPU。
+  // 40k 包 > 16384，后 60% 的包都在位图已满的稳态下。
+  double rxack_ns = 1e30;
+  for (int r = 0; r < 3; ++r) {
+    SimLink link(FastLink());
+    TransportConfig cfg;
+    cfg.initial_max_data = 8ull << 20;
+    cfg.recv_window_bytes = 8ull << 20;
+    Transport b(link, 2, 1, cfg);
+    std::vector<u8> sink;
+    const auto t0 = Clock::now();
+    for (long long i = 0; i < kRxIters; ++i) {
+      b.OnPacket(Bytes(pkts[i]), Time(i + 1));
+      Bytes v = b.Peek(0);
+      if (!v.empty()) b.Consume(0, v.size());
+      if (i & 1) b.Tick(Time(i + 1));  // ack_every_n = 2：这里发出 ACK
+    }
+    const auto t1 = Clock::now();
+    while (link.Poll(1, &sink, kNever - 1)) {
+    }
+    rxack_ns = std::min(rxack_ns, NsPerIter(t0, t1, kRxIters));
+  }
+
   // ---- 4. 发送路径：Tick 推包（含 SimLink 搬运）----
   const long long kTxPkts = 40'000;
   double tx_ns = 1e30;
@@ -424,6 +449,7 @@ int main(int argc, char** argv) {
       {"编码（头 + STREAM 帧）", enc_ns},
       {"解码（头校验 + 帧解析）", dec_ns},
       {"接收路径 OnPacket", rx_ns},
+      {"接收 + 每 2 包回 ACK（含仿真链路）", rxack_ns},
       {"发送路径 Tick（含仿真链路）", tx_ns},
       {"SimLink::Send（仿真开销）", link_ns},
       {"发送路径（扣除仿真开销）", proto_tx},
