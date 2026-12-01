@@ -50,6 +50,8 @@ class UdpSocket final : public IoEndpoint {
   bool SendQueued(Bytes pkt, Time now) override;
   // 把队列里剩下的报文发出去。Tick 末尾或一轮发送结束时必须调用，
   // 否则尾部报文会一直压在队列里——这是批量化最容易踩的坑。
+  // 返回后队列一定为空：内核没收下的（发送缓冲满）就地丢弃、每包记一次 send_fail，
+  // 和 Send 一样当作链路丢包，不重试。返回 false 表示这一批有报文被丢弃。
   bool Flush(Time now);
   bool FlushSend(Time now) override { return Flush(now); }
   // 零拷贝发送：借出批量发送缓冲里的下一个槽位，调用方直接把报文写进去。
