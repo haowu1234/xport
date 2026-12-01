@@ -570,3 +570,108 @@ TEST(LargeBdpPathNotCappedByInflightTable) {
   CHECK(max_inflight > (12u << 20));
   CHECK(mbps > 900.0);
 }
+
+// ---- ACK 区间生成：跳字扫描必须与逐位扫描逐段一致 ----
+
+namespace {
+
+// 逐位扫描的参考实现：给定接收到的包号集合和位图下界，按降序列出最多 16 段连续区间
+std::vector<std::pair<u64, u64>> RefAckRanges(const std::vector<bool>& got, u64 base, u64 hi) {
+  std::vector<std::pair<u64, u64>> out;
+  long long p = static_cast<long long>(hi);
+  while (p >= static_cast<long long>(base) && out.size() < kMaxAckRanges) {
+    while (p >= static_cast<long long>(base) && !got[std::size_t(p)]) --p;
+    if (p < static_cast<long long>(base)) break;
+    const u64 top = u64(p);
+    while (p - 1 >= static_cast<long long>(base) && got[std::size_t(p - 1)]) --p;
+    out.push_back({u64(p), top});
+    --p;
+  }
+  return out;
+}
+
+// 按 got 的模式把包号依次喂给接收端，强制发出一个 ACK，返回它携带的区间
+std::vector<std::pair<u64, u64>> AckRangesFor(const std::vector<bool>& got) {
+  LinkParams p;
+  SimLink link(p);
+  Transport t(link, 2, 1, TransportConfig{});
+  const u8 body[8] = {1};
+  Time now = 0;
+  for (std::size_t pn = 0; pn < got.size(); ++pn) {
+    if (!got[pn]) continue;
+    u8 payload[64];
+    StreamFrame f;
+    f.sid = 0;
+    f.data = Bytes(body, sizeof body);  // 同一 offset 反复送：接收端按 offset 幂等去重
+    const std::size_t n = EncodeStream(MutBytes(payload, sizeof payload), f);
+    Header h;
+    h.pkt_num = pn;
+    h.payload_len = u16(n);
+    u8 pkt[kMtu];
+    const std::size_t hn = EncodeHeader(h, MutBytes(pkt, sizeof pkt));
+    std::memcpy(pkt + hn, payload, n);
+    t.OnPacket(Bytes(pkt, hn + n), ++now);
+  }
+  t.Tick(now + 1'000'000);  // 越过 ACK 合并窗口，把挂起的 ACK 发出去
+
+  std::vector<std::pair<u64, u64>> last;
+  std::vector<u8> pkt;
+  while (link.Poll(1, &pkt, now + 10'000'000)) {
+    Header h;
+    Decoded d;
+    if (!DecodeHeader(Bytes(pkt), &h)) continue;
+    if (!DecodeFrames(Bytes(pkt).subspan(kHeaderSize, h.payload_len), &d) || !d.has_ack) continue;
+    last.clear();
+    for (u8 i = 0; i < d.ack.count; ++i) last.push_back({d.ack.lo[i], d.ack.hi[i]});
+  }
+  return last;
+}
+
+void CheckAckRanges(const std::vector<bool>& got) {
+  u64 hi = 0;
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    if (got[i]) hi = i;
+  }
+  const u64 base = hi > 16383 ? hi - 16383 : 0;  // 接收位图 16384 位，跟着最高包号滑动
+  const auto want = RefAckRanges(got, base, hi);
+  const auto have = AckRangesFor(got);
+  CHECK_EQ(have.size(), want.size());
+  for (std::size_t i = 0; i < std::min(have.size(), want.size()); ++i) {
+    if (have[i] != want[i]) {
+      std::printf("    段 %zu: 得到 [%llu, %llu]，应为 [%llu, %llu]\n", i,
+                  (unsigned long long)have[i].first, (unsigned long long)have[i].second,
+                  (unsigned long long)want[i].first, (unsigned long long)want[i].second);
+      CHECK(false);
+      break;
+    }
+  }
+}
+
+}  // namespace
+
+TEST(AckRangesHolesOnWordBoundaries) {
+  // 空洞落在 64 位字的首尾两侧：跳字扫描最容易差一位的地方
+  std::vector<bool> got(700, true);
+  for (std::size_t pn : {0, 1, 63, 64, 127, 191, 192, 255, 256, 257, 383, 448, 511, 640, 699}) {
+    got[pn] = false;
+  }
+  CheckAckRanges(got);
+}
+
+TEST(AckRangesFullSlidingBitmap) {
+  // 不丢包、包号超过位图宽度：整张位图是一段连续 1，区间下界是滑动后的位图下界
+  CheckAckRanges(std::vector<bool>(40'000, true));
+  std::vector<bool> got(40'000, true);
+  got[40'000 - 16384 + 5] = false;  // 位图底部附近的一个洞
+  CheckAckRanges(got);
+}
+
+TEST(AckRangesRandomLoss) {
+  Rng rng(42);
+  for (int round = 0; round < 4; ++round) {
+    std::vector<bool> got(40'000);
+    for (std::size_t i = 0; i < got.size(); ++i) got[i] = rng.NextUnit() > 0.01;
+    got.back() = true;
+    CheckAckRanges(got);
+  }
+}

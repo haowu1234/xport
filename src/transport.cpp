@@ -1,6 +1,7 @@
 #include "xport/transport.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -184,8 +185,24 @@ void Transport::SendAck(Time now) {
       }
       if (bit < 0) break;
       const u64 hi = recv_base_ + u64(bit);
+      // 向下找这段连续 1 的起点。全 1 的字同样一次跳过：不丢包时整个位图（16384 位）
+      // 就是一段连续 1，逐位走的话每个 ACK 要 16k 次迭代、几微秒——DPDK 后端上
+      // 它占了传输循环约三分之一的 CPU，而 cpubench 的接收路径没覆盖到"位图已满"。
       long long lo = bit;
-      while (lo > 0 && RecvBit(std::size_t(lo - 1))) --lo;
+      while (lo > 0) {
+        const std::size_t idx = std::size_t(lo - 1);
+        const std::size_t w = idx >> 6;
+        const unsigned off = unsigned(idx & 63);
+        const u64 mask = (off == 63) ? ~0ull : ((1ull << (off + 1)) - 1ull);
+        const u64 zeros = ~recv_bits_[w] & mask;  // 该字里 [0, off] 范围内的 0 位
+        if (zeros == 0) {
+          lo = static_cast<long long>(w * 64);  // [w*64, idx] 全是 1，整字跳过
+          continue;
+        }
+        // 最高的那个 0 位之上到 idx 全是 1：连续段从它的下一位开始
+        lo = static_cast<long long>(w * 64 + std::size_t(63 - std::countl_zero(zeros)) + 1);
+        break;
+      }
       a.lo[a.count] = recv_base_ + u64(lo);
       a.hi[a.count] = hi;
       ++a.count;
