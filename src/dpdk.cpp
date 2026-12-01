@@ -7,9 +7,17 @@
 #include <rte_lcore.h>
 #include <rte_mbuf.h>
 #include <rte_mempool.h>
+#ifdef XPORT_DPDK_NET_VHOST
+#include <rte_eth_vhost.h>
+#include <rte_vhost.h>
+#endif
 
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 namespace xport {
 
@@ -71,6 +79,8 @@ void DpdkCleanup() {
 
 DpdkEndpoint::~DpdkEndpoint() {
   if (pending_tx_) rte_pktmbuf_free(pending_tx_);
+  if (rxv_pending_ > 0) rte_pktmbuf_free_bulk(rxv_.data(), unsigned(rxv_pending_));
+  if (rx_armed_) rte_eth_dev_rx_intr_disable(port_, 0);
   if (qcount_ > 0) rte_pktmbuf_free_bulk(txq_.data(), unsigned(qcount_));
   if (started_) rte_eth_dev_stop(port_);
   if (configured_) rte_eth_dev_close(port_);
@@ -90,6 +100,7 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
   self->burst_ = cfg.burst;
   self->udp_checksum_ = cfg.udp_checksum;
   self->zero_copy_tx_ = cfg.zero_copy_tx;
+  self->rx_intr_ = cfg.rx_interrupt;
 
   if (!frame::ParseIpv4(cfg.local_ip.c_str(), &self->addr_.src_ip)) {
     return fail("local_ip 非法: " + cfg.local_ip);
@@ -111,6 +122,7 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
   rte_eth_dev_info info;
   int rc = rte_eth_dev_info_get(port, &info);
   if (rc != 0) return fail("读设备信息失败: " + RteErr(rc));
+  self->is_vhost_ = info.driver_name != nullptr && std::strcmp(info.driver_name, "net_vhost") == 0;
 
   // 不开 RSS（单队列）。只按设备能力开 UDP 校验和 offload；IPv4 头校验和只有 20 字节，
   // 软件算几纳秒，vhost / virtio 也都不提供，不值得多一条分支。
@@ -126,6 +138,8 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
       self->rx_csum_offload_ = true;
     }
   }
+  // 收包中断要在 configure 时声明；不支持的 PMD 会在 configure / start 时报错
+  if (cfg.rx_interrupt) conf.intr_conf.rxq = 1;
   rc = rte_eth_dev_configure(port, 1, 1, &conf);
   if (rc != 0) return fail("rte_eth_dev_configure 失败: " + RteErr(rc));
   self->configured_ = true;
@@ -289,8 +303,14 @@ bool DpdkEndpoint::FlushSend(Time /*now*/) {
 template <class Deliver>
 std::size_t DpdkEndpoint::RecvImpl(Deliver&& deliver) {
   ++poll_calls_;
-  ++rx_bursts_;
-  const u16 got = rte_eth_rx_burst(port_, 0, rxv_.data(), u16(burst_));
+  u16 got = 0;
+  if (rxv_pending_ > 0) {  // ArmRxWakeup 补收到的包已经在 rxv_ 里
+    got = u16(rxv_pending_);
+    rxv_pending_ = 0;
+  } else {
+    ++rx_bursts_;
+    got = rte_eth_rx_burst(port_, 0, rxv_.data(), u16(burst_));
+  }
   if (got == 0) {
     ++empty_polls_;
     return 0;
@@ -375,10 +395,80 @@ std::size_t DpdkEndpoint::RecvEach(RxSink sink, Time now) {
   return RecvImpl([sink, now](std::size_t, Bytes payload) { sink.fn(sink.ctx, payload, now); });
 }
 
+long long DpdkEndpoint::rx_wakeup_fd() {
+  if (!rx_intr_) return -1;
+#ifndef XPORT_DPDK_NET_VHOST
+  // 读不空 kickfd 的话 vhost 的中断 fd 一直可读，"睡"等于空转：如实报告不支持
+  if (is_vhost_) return -1;
+#endif
+  if (wake_fd_ < 0) {
+    const int fd = rte_eth_dev_rx_intr_ctl_q_get_fd(port_, 0);
+    if (fd < 0) return -1;
+    // 自己读空 eventfd 时不能阻塞
+    const int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    wake_fd_ = fd;
+  }
+  return wake_fd_;
+}
+
+bool DpdkEndpoint::ArmRxWakeup() {
+  if (!rx_intr_ || rx_armed_ || rxv_pending_ > 0) return false;
+  if (rte_eth_dev_rx_intr_enable(port_, 0) != 0) return false;
+  ++rx_bursts_;
+  const u16 got = rte_eth_rx_burst(port_, 0, rxv_.data(), u16(burst_));
+  if (got > 0) {
+    rxv_pending_ = got;
+    rte_eth_dev_rx_intr_disable(port_, 0);
+    ++rx_arm_aborts_;
+    return false;
+  }
+  rx_armed_ = true;
+  ++rx_arms_;
+  return true;
+}
+
+void DpdkEndpoint::DisarmRxWakeup() {
+  if (!rx_armed_) return;
+  rx_armed_ = false;
+  rte_eth_dev_rx_intr_disable(port_, 0);
+  if (is_vhost_) {
+    DrainVhostKick();
+  } else if (wake_fd_ >= 0) {
+    u64 v;
+    // eventfd：读一次就清零（virtio-user 给的是 callfd，真网卡给的是 VFIO 的 eventfd）
+    while (::read(int(wake_fd_), &v, sizeof v) == ssize_t(sizeof v)) {
+    }
+  }
+}
+
+// vhost 驱动的队列中断 fd 是一个代理 epoll，里面挂着对端（virtio）的 kick eventfd。
+// DPDK 26.11 的 vhost 库和驱动都不读这个 eventfd，EAL 也因为 efd_counter_size = 0 不读，
+// 于是对端 kick 过一次之后它就永远可读，"睡"会立刻醒——实测空闲时 3 秒被"叫醒" 386 万次、
+// CPU 仍是 100%。这里自己把它读空。本端 rxq 0 对应对端 txq 0，即 vring 1
+// （与驱动 eth_rxq_intr_enable 里的 (qid << 1) + 1 一致）。
+void DpdkEndpoint::DrainVhostKick() {
+#ifdef XPORT_DPDK_NET_VHOST
+  const int vid = rte_eth_vhost_get_vid_from_port_id(port_);
+  if (vid < 0) return;
+  rte_vhost_vring vr;
+  if (rte_vhost_get_vhost_vring(vid, 1, &vr) != 0 || vr.kickfd < 0) return;
+  if (vr.kickfd != vhost_kickfd_) {  // 对端重连会换 fd：重新设非阻塞
+    const int fl = fcntl(vr.kickfd, F_GETFL, 0);
+    if (fl >= 0) fcntl(vr.kickfd, F_SETFL, fl | O_NONBLOCK);
+    vhost_kickfd_ = vr.kickfd;
+  }
+  u64 v;
+  while (::read(vr.kickfd, &v, sizeof v) == ssize_t(sizeof v)) {
+  }
+#endif
+}
+
 void DpdkEndpoint::ResetCounters() {
   IoEndpoint::ResetCounters();
   rx_bursts_ = tx_bursts_ = tx_nombuf_ = 0;
   rx_filtered_ = rx_malformed_ = rx_bad_csum_ = rx_csum_trusted_ = 0;
+  rx_arms_ = rx_arm_aborts_ = 0;
 }
 
 }  // namespace xport

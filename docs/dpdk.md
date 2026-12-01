@@ -47,10 +47,11 @@ sudo ./build/apps/xport_dpdk_bench --help
 
 | 取舍 | 原因 |
 |---|---|
-| 收发各拷贝一次 | `Datagram` 自己持有 vector、`Send` 收 span，零拷贝要改 `IoEndpoint` 接口。先测出拷贝占多少再决定 |
+| 零拷贝收发（#28） | `Transport::PollRecv` 走 `RecvEach`，直接从 mbuf 解析；发送用 `AcquireTx` / `CommitTx` 把包直接编进 mbuf。`--copy-rx` / `--copy-tx` 回到拷贝路径做 A/B |
 | 单端口单队列 | 与 `UdpSocket` 一致：单流永远在一个核上，多队列帮不上单流 |
 | 静态邻居，不做 ARP | 对端 MAC 由调用方给；收到 ARP 按"不是给我们的"计数 |
-| UDP 校验和默认软件计算 | xport 头里的 CRC 只覆盖头部 18 字节，载荷的完整性只能靠 UDP 校验和。`--no-csum` 可做 A/B |
+| UDP 校验和优先 offload（#26） | xport 头里的 CRC 只覆盖头部 18 字节，载荷的完整性只能靠 UDP 校验和，所以不关；设备支持时交给网卡 / virtio，不支持时软件算。`--no-offload`、`--no-csum` 可做 A/B |
+| 忙轮询为默认，收包中断可选 | 忙轮询时延最低但空闲也占满一个核；`rx_interrupt` 开了以后由调用方决定何时睡，见下文 |
 | tx 队列满就丢、不重试 | 与内核发送缓冲满同语义，交给丢包恢复；重试只会把背压藏起来，拥塞控制看不到 |
 | 不支持 VLAN / 分片 | 发送端从不产生；收到就丢弃并计数 |
 
@@ -94,9 +95,57 @@ xport 只跑到约 0.66 Mpps，远低于端点上限：**在这个环境里瓶�
 为什么不能当性能结论：虚拟化环境；vhost / virtio-user 两端都是同一进程里的内存拷贝，
 没有网卡、没有 DMA、没有 PCIe；内核回环同样跑在这台虚拟机里。真实结论要在真机 + 真网卡上重测。
 
+## 收包中断：空闲时休眠
+
+忙轮询下 `rte_eth_rx_burst` 空转，没有流量也占满一个核。`DpdkConfig::rx_interrupt = true` 之后，
+端点交出队列中断的 fd，和 `UdpSocket::native_handle()` 一样注册进 xport 的 `Poller`，与
+`Transport::NextWakeup()` 的截止时刻一起等：
+
+```cpp
+poller->Add(ep->rx_wakeup_fd());
+// 事件循环里，这一轮一个包都没收到时：
+if (ep->ArmRxWakeup()) poller->WaitUntil(transport.NextWakeup(), now, spin_us);
+ep->DisarmRxWakeup();
+```
+
+- `ArmRxWakeup` 开中断后**再收一次**：最后一次轮询到开中断之间到达的包不会触发中断，不补这一次
+  就要白等到截止时刻。补收到包就返回 false，包留给下一次 `Recv`，这一轮别睡。
+- `DisarmRxWakeup` 关中断并把 eventfd 读空——不读空的话 fd 一直可读，下次一睡就醒。
+- 支持收包中断的 PMD（DPDK 26.11 源码里有 `rx_queue_intr_enable`）：vhost、virtio、mlx5、ice、
+  i40e、ixgbe、iavf、ena、tap；没有：af_xdp、memif、af_packet、null、ring。
+
+**vhost 的坑**：vhost 驱动给的中断 fd 是一个代理 epoll，里面挂着对端的 kick eventfd，而 vhost
+库和驱动都不读它（EAL 也因为 `efd_counter_size = 0` 不读）。对端 kick 过一次之后它就永远可读：
+实测空闲 3 秒"被包叫醒"386 万次、CPU 仍是 100%。端点在 `DisarmRxWakeup` 里通过
+`rte_eth_vhost_get_vid_from_port_id` + `rte_vhost_get_vhost_vring` 拿到 kickfd 自己读空。这个函数在
+驱动库 `librte_net_vhost` 里，`libdpdk.pc` 不带驱动库，CMake 用 `find_library` 单独找；找不到时
+vhost 端口的 `rx_wakeup_fd()` 返回 -1（不提供中断），其它设备不受影响。
+
+`xport_dpdk_bench --wait sleep` 用的就是这套机制；`--idle S`、`--rpc N`、`--pingpong N`
+分别量空闲 CPU、同线程小消息、两线程乒乓（每个线程管一端，服务端线程用 `--server-cpu` 绑核）。
+
+虚拟机里的结果（环境同上一节；**唤醒时延在真机上会不同**）：
+
+| 场景 | 忙轮询 | 收包中断休眠 |
+|---|---|---|
+| 空闲 3 秒 | CPU 100% | CPU 0.2 ms / 3 s ≈ 0%（睡 2 次） |
+| 乒乓 256 B，间隔 1 ms，2000 次 | 往返 p50 1 µs / p99 7 µs，两线程各 100% | 4 次：往返 p50 59 ~ 85 µs、p99 163 ~ 347 µs；CPU 4 ~ 5% / 3 ~ 4% |
+| 乒乓 256 B，间隔 100 µs，2000 次 | 往返 p50 1 µs / p99 3 µs，两线程各 100% | 4 次：往返 p50 29 ~ 31 µs、p99 39 ~ 77 µs；CPU 11 ~ 15% / 8 ~ 10% |
+| 大块 512 MB × 5，`--noverify`，两轮 | 42988 / 41414 Mbps | 42005 / 42546 Mbps |
+
+- 乒乓里服务端 3000 次睡眠有 2999 次是被包叫醒的：唤醒路径确实在起作用。1 ms 间隔这一档在
+  虚拟机里波动大，100 µs 那档稳定；最大值两种模式都偶有 1 ~ 2 ms 的离群点（虚拟机调度）。
+- 往返时延里有两次唤醒（服务端被请求叫醒、客户端被回复叫醒）；空闲越久唤醒越慢（1 ms 间隔比
+  100 µs 慢），推测是虚拟机里 vCPU 空闲时被宿主机挂起、再调度的代价，真机未测。
+- 大块传输时每一轮都有包，根本不会去睡，吞吐不受影响。
+- 小消息场景要时延还是要 CPU，是调用方的选择；进一步可以做"最后一个包之后先自旋一小段再睡"
+  的自适应策略，还没做。
+
 ## 下一步
 
 - 真机 + 真网卡（mlx5 / ice / ENA）重测，并与内核 UDP 同机对比。
-- 校验和 offload（`RTE_ETH_TX_OFFLOAD_UDP_CKSUM` / rx 校验结果），省掉每包约 110 ns。
-- 测清两次拷贝的占比，再决定是否把 `IoEndpoint` 改成借出 mbuf 的零拷贝接口。
-- 协议循环成了瓶颈：用 perf 看 0.66 Mpps 时每包时间花在哪里。
+- 收包中断在真网卡上的唤醒时延（VFIO + MSI-X）；"先自旋一小段再睡"的自适应策略。
+- bench 的校验哈希现在是循环里的大头（带 / 不带校验约 21.7 / 41 Gbps），换更快的校验方式。
+- ARP、多队列 / RSS、VLAN、巨帧；CI 里加一个编译 DPDK 后端的任务。
+
+已完成：校验和 offload（#26）、环形接收位图（#27）、零拷贝收发（#28）。

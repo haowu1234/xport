@@ -65,6 +65,11 @@ struct DpdkConfig {
   // 零拷贝发送：Transport 直接把报文编进 mbuf（AcquireTx / CommitTx）。false = 一律拷贝，
   // 只用于 A/B 对照
   bool zero_copy_tx = true;
+  // 收包中断：空闲时线程可以真正睡下去，来包时被唤醒（不是忙轮询空转一个核）。
+  // 需要 PMD 支持（vhost、virtio、mlx5、ice、i40e、ixgbe、iavf、ena、tap 等有；
+  // af_xdp、memif、af_packet、null、ring 没有）。默认关：开了以后由调用方决定何时睡，
+  // 见 DpdkEndpoint::ArmRxWakeup。
+  bool rx_interrupt = false;
 };
 
 class DpdkEndpoint final : public IoEndpoint {
@@ -108,6 +113,23 @@ class DpdkEndpoint final : public IoEndpoint {
   bool tx_csum_offload() const { return tx_csum_offload_; }
   bool rx_csum_offload() const { return rx_csum_offload_; }
   u64 rx_csum_trusted() const { return rx_csum_trusted_; }  // 凭 offload 标志免于软件校验的包
+
+  // ---- 收包中断（DpdkConfig::rx_interrupt）----
+  // 与 xport 的 Poller 配合使用，和 UdpSocket::native_handle() 的地位相同：
+  //   poller->Add(ep->rx_wakeup_fd());
+  //   没事可做时：if (ep->ArmRxWakeup()) poller->WaitUntil(截止时刻, now, spin_us);
+  //              ep->DisarmRxWakeup();
+  // 中断只用来"叫醒"，收包仍然走 Recv / RecvEach。
+  //
+  // 队列中断 fd；-1 表示没开或设备不支持。第一次调用时才取（vhost 要等对端连上才有）。
+  long long rx_wakeup_fd();
+  // 睡前调用：开中断。开完会再收一次——最后一次轮询到开中断之间到达的包不会触发中断，
+  // 不补这一次就要白等到截止时刻。补收到包时返回 false（包留给下一次 Recv，这轮别睡）。
+  bool ArmRxWakeup();
+  // 醒后调用：关中断、把 eventfd 读空（不读空的话 fd 一直可读，下次一睡就醒）。
+  void DisarmRxWakeup();
+  u64 rx_arms() const { return rx_arms_; }              // 成功开中断准备睡的次数
+  u64 rx_arm_aborts() const { return rx_arm_aborts_; }  // 开中断后补收到包、放弃睡眠的次数
   void ResetCounters() override;
 
  private:
@@ -132,6 +154,13 @@ class DpdkEndpoint final : public IoEndpoint {
   std::vector<rte_mbuf*> txq_;  // 待发队列，容量 = burst_
   rte_mbuf* pending_tx_ = nullptr;  // AcquireTx 借出、还没 CommitTx 的那个
   bool zero_copy_tx_ = true;
+  void DrainVhostKick();
+  bool rx_intr_ = false;       // 配置要求开收包中断
+  bool is_vhost_ = false;      // net_vhost 驱动：中断 fd 是代理 epoll，要另外读空对端的 kickfd
+  int vhost_kickfd_ = -1;      // 已设成非阻塞的那个 kickfd（对端重连会换）
+  bool rx_armed_ = false;      // 当前中断已开（ArmRxWakeup 成功、还没 Disarm）
+  long long wake_fd_ = -1;
+  std::size_t rxv_pending_ = 0;  // ArmRxWakeup 补收到、还没交付的包（在 rxv_ 前部）
   std::size_t qcount_ = 0;
   std::vector<rte_mbuf*> rxv_;  // rx_burst 的落地数组
   std::vector<u8> scratch_;     // 多段 mbuf 线性化用（单段时不用）
@@ -143,6 +172,8 @@ class DpdkEndpoint final : public IoEndpoint {
   u64 rx_malformed_ = 0;
   u64 rx_bad_csum_ = 0;
   u64 rx_csum_trusted_ = 0;
+  u64 rx_arms_ = 0;
+  u64 rx_arm_aborts_ = 0;
   char err_[160] = {};
 };
 
