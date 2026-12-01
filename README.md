@@ -9,8 +9,8 @@
 ![dependencies](https://img.shields.io/badge/dependencies-none-3fb950)
 
 xport 在 UDP 之上实现了一套可靠、有序、支持多流复用的传输协议：协议语义对齐 QUIC / RFC，
-线格式完全自研（**不与标准 QUIC 互通**）。同一个 `IoEndpoint` 抽象下有两套后端
-——**确定性链路仿真器**与**真实 UDP socket**，上层代码零改动。
+线格式完全自研（**不与标准 QUIC 互通**）。同一个 `IoEndpoint` 抽象下有三套后端
+——**确定性链路仿真器**、**真实 UDP socket**，以及可选的 **DPDK 内核旁路**（原型，`-DXPORT_WITH_DPDK=ON`），上层代码零改动。
 
 它适合：读懂一个现代传输协议是怎么落地的、在可复现的仿真里验证拥塞控制、
 拿来做协议实验的底座。它**不适合**直接用于生产：目前没有握手、没有加密（见[能力矩阵](#能力矩阵)）。
@@ -34,9 +34,9 @@ xport 在 UDP 之上实现了一套可靠、有序、支持多流复用的传输
 
 ## 架构
 
-![xport 协议架构](docs/figs/architecture-reference.png)
+![xport 协议架构](docs/figs/architecture-overview.svg)
 
-<sub>架构图展示应用、Transport、IoEndpoint 与可替换后端之间的数据路径和反馈闭环。</sub>
+<sub>蓝色实线是数据路径，橙色虚线是反馈：对端回来的 ACK 在 Transport 内部分发给拥塞控制（RTT、丢包）、丢包恢复（ACK 区间）和流控（MAX_DATA）。图中编号与底部"一个包的一生"对应。手写 SVG，直接改源文件。</sub>
 
 **分层原则**：`Transport` 不认识网络。它只依赖 `IoEndpoint` 的
 `Send(Bytes, Time)` 与 `Recv(Batch*, Time)`，所以"跑仿真"和"跑真 socket"是同一条代码路径。
@@ -433,6 +433,7 @@ include/xport/
   io.h          IoEndpoint 抽象
   sim.h         确定性链路仿真 + SimEndpoint
   udp.h         真实 UDP socket 后端（Winsock / BSD）
+  dpdk.h        DPDK 内核旁路后端（原型，XPORT_WITH_DPDK=ON 时编译）
   poller.h      带超时的可读等待（epoll / kqueue / WSAPoll / poll），事件循环用
   transport.h   连接：可靠传输、重组、流控、DRR 调度
 src/            对应实现
