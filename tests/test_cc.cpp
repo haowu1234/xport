@@ -182,6 +182,22 @@ TEST(PacingRateUsesMicrosecondSrtt) {
   CHECK(cc.PacingRateBps(0) > 0);  // 还没有 RTT 样本时也不能除零
 }
 
+TEST(RenoFriendlyUsesMicrosecondSrtt) {
+  // 微秒级 RTT 下三次项 C·(t−K)³（C = 0.4 段/秒³）几毫秒内几乎为 0，拥塞避免期的增长全靠
+  // Reno 友好项 W_est = W_max·β + α·t/RTT。RTT 曾被下限钳在 100 µs：10 µs RTT 时 W_est
+  // 只按真实轮数的十分之一增长，丢包后回涨比 Reno 慢 10 倍。
+  CcConfig cfg;
+  CubicCc cc(cfg);
+  cc.OnAck(490 * kMss, 1, 0, 10, 10);  // 窗口推到 500 段
+  cc.OnCongestion(0);
+  const double b = cfg.cubic_beta;
+  const double alpha = 3.0 * (1.0 - b) / (1.0 + b);
+  // 降窗后 1 ms、RTT 10 µs：Reno 已经走了 100 轮
+  const double expect = (500.0 * b + alpha * 100.0) * double(kMss);
+  CHECK(Near(cc.RenoFriendlyBytes(1000, 10), expect, 1.0));
+  CHECK(std::isfinite(cc.RenoFriendlyBytes(1000, 0)));  // 还没有 RTT 样本时也不能除零
+}
+
 TEST(RenoModeHalvesAndGrowsLinearly) {
   CcConfig cfg;
   cfg.algo = CcAlgo::kReno;

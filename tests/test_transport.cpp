@@ -710,3 +710,36 @@ TEST(AckRangesRandomLoss) {
     CheckAckRanges(got);
   }
 }
+
+TEST(MicrosecondRttRecoversFromRandomLossAtRenoSpeed) {
+  // 10 µs RTT、10 Gbps、0.3% 随机丢包：每次丢包降窗后，CUBIC 的回涨全靠 Reno 友好项
+  // （三次项在微秒级 RTT 下几毫秒内几乎为 0）。该项的 RTT 曾被下限钳在 100 µs，回涨比
+  // Reno 慢 10 倍，窗口在丢包间隔里长不回来：修复前 goodput 5.75 Gbps；
+  // 修复后 9.18 Gbps（SimLink 串行化按整微秒取整，1400 B 包在此带宽下实际可用约 10.9 Gbps）。
+  LinkParams p;
+  p.delay_us = 5;
+  p.bandwidth_mbps = 10'000;
+  p.loss_pct = 0.3;
+  p.seed = 1;
+  TransportConfig cfg;
+  cfg.initial_max_data = 64ull << 20;
+  cfg.recv_window_bytes = 64ull << 20;
+  Rig r(p, cfg);
+  const u32 sid = r.a.OpenStream();
+  const auto data = MakeData(16u << 20, 13);
+  r.a.Write(sid, Bytes(data));
+
+  std::vector<u8> pkt;
+  Time now = 0;
+  for (; now < 500'000 && !(r.a.SendComplete() && r.Got(sid).size() == data.size()); ++now) {
+    r.a.Tick(now);
+    r.b.Tick(now);
+    while (r.link.Poll(1, &pkt, now)) r.a.OnPacket(Bytes(pkt), now);
+    while (r.link.Poll(2, &pkt, now)) r.b.OnPacket(Bytes(pkt), now);
+    r.Drain();
+  }
+  CHECK(r.Got(sid) == data);
+  const double gbps = double(data.size()) * 8.0 / double(now) / 1000.0;
+  std::printf("    goodput %.2f Gbps, %llu us\n", gbps, (unsigned long long)now);
+  CHECK(gbps > 8.5);
+}

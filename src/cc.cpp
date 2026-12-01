@@ -60,7 +60,10 @@ double CubicCc::CubicCurveBytes(Time now) const {
 }
 
 double CubicCc::RenoFriendlyBytes(Time now, u64 srtt_us) const {
-  const double rtt_s = std::max(double(srtt_us) / 1e6, 1e-4);
+  // 下限只为防除零，取 1 µs（时钟粒度），与 PacingRateBps 一致。曾经是 100 µs：微秒级 RTT 下
+  // 三次项几毫秒内几乎为 0，拥塞避免期的增长全靠这一项，钳住后回涨比 Reno 慢 RTT/100 µs 倍
+  // （10 µs RTT、0.3% 随机丢包的仿真里 goodput 5.75 → 9.18 Gbps）。
+  const double rtt_s = std::max(double(srtt_us) / 1e6, 1e-6);
   const double t = double(now - epoch_start_) / 1e6;
   const double b = cfg_.cubic_beta;
   const double seg = w_max_seg_ * b + (3.0 * (1.0 - b) / (1.0 + b)) * (t / rtt_s);
