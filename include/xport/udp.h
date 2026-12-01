@@ -25,6 +25,9 @@ struct UdpConfig {
   int rcvbuf_bytes = 4 << 20;
   int sndbuf_bytes = 4 << 20;
   std::size_t batch = 32;  // 一次批量收发最多多少个报文；上限 64（单次批量 syscall 的上限）
+  // 单个报文的最大长度：批量收发缓冲按它切槽位。用巨帧（TransportConfig::mtu > kMtu）时
+  // 设成同样的值；比它大的报文在批量收包路径上会被截断、随后被协议层当成坏包丢掉。
+  std::size_t max_datagram = kMtu;
   // 批量收发（Linux sendmmsg / macOS sendmsg_x）。平台不支持或运行时探测失败会自动
   // 回退到逐包路径，所以打开它是安全的。设 false 可做 A/B 对照。
   bool use_batch = true;
@@ -85,12 +88,13 @@ class UdpSocket final : public IoEndpoint {
   int actual_rcvbuf_ = 0;
   int actual_sndbuf_ = 0;
   std::size_t batch_ = 32;
+  std::size_t slot_ = kMtu;  // 批量缓冲每个槽位的字节数（= max_datagram，钳在 [kMinMtu, kMaxMtu]）
   bool want_batch_ = true;
   std::vector<u8> rxbuf_;  // 复用的单包接收缓冲
 
-  // 批量收发用的常驻缓冲：一次性按 batch × MTU 分配，收发热路径零 malloc。
-  std::vector<u8> txpool_;   // 发送队列的报文内容，按 kMtu 跨步切片
-  std::vector<u8> rxpool_;   // 接收批量的落地缓冲，同样按 kMtu 切片
+  // 批量收发用的常驻缓冲：一次性按 batch × slot_ 分配，收发热路径零 malloc。
+  std::vector<u8> txpool_;   // 发送队列的报文内容，按 slot_ 跨步切片
+  std::vector<u8> rxpool_;   // 接收批量的落地缓冲，同样按 slot_ 切片
   std::vector<std::size_t> txlen_;  // 队列中各报文的长度
   std::size_t qcount_ = 0;          // 当前排队的报文数
   bool tx_lent_ = false;            // AcquireTx 借出了槽位 qcount_，还没 CommitTx

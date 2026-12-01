@@ -2,6 +2,7 @@
 
 #include "xport/batch_io.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -83,19 +84,20 @@ UdpSocket::~UdpSocket() {
 std::unique_ptr<UdpSocket> UdpSocket::Open(const UdpConfig& cfg, std::string* err) {
   auto self = std::unique_ptr<UdpSocket>(new UdpSocket());
   self->batch_ = cfg.batch ? cfg.batch : 32;
+  self->slot_ = std::clamp<std::size_t>(cfg.max_datagram, kMinMtu, kMaxMtu);
   // 以前不钳：batch > 64 时 Flush 只发前 64 个，其余被清出队列，没发也没记 send_fail
   if (self->batch_ > kMaxBatch) self->batch_ = kMaxBatch;
   // 比 MTU 略大：真实链路上偶尔会有对方发的超大包（比如误配 jumbo），
   // 缓冲太小会被截断成"看似合法的短包"，那是最难查的一类问题。
-  self->rxbuf_.resize(kMtu * 4);
+  self->rxbuf_.resize(std::max(kMtu * 4, self->slot_ * 2));
   self->want_batch_ = cfg.use_batch;
   // 批量缓冲一次性分配好：热路径上只做 memcpy，不碰 malloc
   if (self->want_batch_ && batch::Probe().send) {
-    self->txpool_.resize(kMtu * self->batch_);
+    self->txpool_.resize(self->slot_ * self->batch_);
     self->txlen_.resize(self->batch_, 0);
   }
   if (self->want_batch_ && batch::Probe().recv) {
-    self->rxpool_.resize(kMtu * self->batch_);
+    self->rxpool_.resize(self->slot_ * self->batch_);
   }
 
   sockaddr_in local{};
@@ -222,10 +224,10 @@ const char* UdpSocket::batch_backend() const {
 }
 
 bool UdpSocket::SendQueued(Bytes pkt, Time now) {
-  if (!batch_enabled() || pkt.size() > kMtu) return Send(pkt, now);
+  if (!batch_enabled() || pkt.size() > slot_) return Send(pkt, now);
 
   // 这里 qcount_ < batch_ 恒成立：攒满就 Flush，而 Flush 之后队列一定为空（见 Flush）。
-  std::memcpy(txpool_.data() + qcount_ * kMtu, pkt.data(), pkt.size());
+  std::memcpy(txpool_.data() + qcount_ * slot_, pkt.data(), pkt.size());
   txlen_[qcount_] = pkt.size();
   ++qcount_;
   // 攒满就发。不等下一次 Flush，省掉调用方记状态的负担。
@@ -237,16 +239,16 @@ MutBytes UdpSocket::AcquireTx(std::size_t max_len) {
   // 只有批量路径有常驻发送缓冲可借；逐包路径退回调用方自己的缓冲 + SendQueued。
   // qcount_ >= batch_ 不会出现（攒满就 Flush，Flush 之后队列为空），留作防御：
   // 借出的槽位 qcount_ 必须落在 txpool_ 之内
-  if (tx_lent_ || !batch_enabled() || max_len > kMtu || qcount_ >= batch_) return {};
+  if (tx_lent_ || !batch_enabled() || max_len > slot_ || qcount_ >= batch_) return {};
   tx_lent_ = true;
-  return MutBytes(txpool_.data() + qcount_ * kMtu, max_len);
+  return MutBytes(txpool_.data() + qcount_ * slot_, max_len);
 }
 
 bool UdpSocket::CommitTx(std::size_t len, Time now) {
   if (!tx_lent_) return false;
   tx_lent_ = false;
   if (len == 0) return true;  // 放弃：槽位本来就没被计入队列
-  if (len > kMtu) {
+  if (len > slot_) {
     ++send_fail_;
     return false;
   }
@@ -267,9 +269,9 @@ bool UdpSocket::Flush(Time now) {
   batch::Slot slots[kMaxBatch];
   const unsigned n = unsigned(qcount_ < kMaxBatch ? qcount_ : kMaxBatch);  // batch_ 已钳，兜底
   for (unsigned i = 0; i < n; ++i) {
-    slots[i].data = txpool_.data() + i * kMtu;
+    slots[i].data = txpool_.data() + i * slot_;
     slots[i].len = txlen_[i];
-    slots[i].capacity = kMtu;
+    slots[i].capacity = slot_;
   }
 
   // 不管这一批发出去多少，Flush 之后队列都是空的：内核没收下的不留着重试。
@@ -288,7 +290,7 @@ bool UdpSocket::Flush(Time now) {
     std::snprintf(err_, sizeof err_, "批量发送失败，已回退逐包");
     bool all = true;
     for (unsigned i = 0; i < n; ++i) {
-      if (!Send(Bytes(txpool_.data() + i * kMtu, txlen_[i]), now)) all = false;
+      if (!Send(Bytes(txpool_.data() + i * slot_, txlen_[i]), now)) all = false;
     }
     return all;
   }
@@ -335,9 +337,9 @@ std::size_t UdpSocket::RecvImpl(Deliver&& deliver) {
     batch::Slot slots[kMaxBatch];
     const unsigned want = unsigned(batch_ < kMaxBatch ? batch_ : kMaxBatch);
     for (unsigned i = 0; i < want; ++i) {
-      slots[i].data = rxpool_.data() + i * kMtu;
+      slots[i].data = rxpool_.data() + i * slot_;
       slots[i].len = 0;
-      slots[i].capacity = kMtu;
+      slots[i].capacity = slot_;
     }
     ++recv_syscalls_;
     const int got = batch::Recv(fd_, slots, want);

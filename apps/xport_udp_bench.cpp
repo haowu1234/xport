@@ -115,8 +115,12 @@ std::vector<u8> MakeData(std::size_t n, u32 seed) {
 
 const char* kLocal = "127.0.0.1";
 
+// --mtu：xport 报文长度。socket 的批量缓冲槽位和 Transport 都按它来
+std::size_t g_mtu = kMtu;
+
 std::unique_ptr<UdpSocket> OpenSocket(int buf, std::string* err) {
   UdpConfig c;
+  c.max_datagram = g_mtu;
   c.bind_addr = kLocal;
   c.bind_port = 0;
   c.peer_port = 0;
@@ -279,6 +283,7 @@ Result RunXport(const RunOpts& o) {
   }
 
   TransportConfig tc;
+  tc.mtu = u32(g_mtu);
   tc.initial_max_data = o.window;
   tc.recv_window_bytes = o.window;
   tc.ack_delay_us = o.ack_delay_us;
@@ -643,6 +648,7 @@ int main(int argc, char** argv) {
     }
     else if (a == "--spin-us" && i + 1 < argc) base.spin_us = u32(std::atoi(argv[++i]));
     else if (a == "--copy-rx") base.copy_rx = true;
+    else if (a == "--mtu" && i + 1 < argc) g_mtu = std::size_t(std::atoi(argv[++i]));
     else if (a == "--cc" && i + 1 < argc) {
       const std::string n = argv[++i];
       bool found = false;
@@ -671,6 +677,7 @@ int main(int argc, char** argv) {
           "                   epoll/kqueue，用来看空闲 CPU 占用\n"
           "  --spin-us US     sleep 模式下截止时刻不到这么近就自旋不睡，默认 50\n"
           "  --copy-rx        收包先拷进 Batch 再交给协议（旧路径，A/B 对照零拷贝接收）\n"
+          "  --mtu B          xport 报文长度（UDP 载荷），默认 1400；回环上可用巨帧 8972\n"
           "  --limit S        单次超时（秒），默认 60\n"
           "  --trace FILE     导出 cwnd/RTT 轨迹 CSV\n"
           "  --csv FILE       导出结果 CSV\n");

@@ -13,6 +13,7 @@
 #endif
 
 #include <cstdio>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -101,6 +102,7 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
   self->udp_checksum_ = cfg.udp_checksum;
   self->zero_copy_tx_ = cfg.zero_copy_tx;
   self->rx_intr_ = cfg.rx_interrupt;
+  self->mtu_ = std::clamp<std::size_t>(cfg.mtu, kMinMtu, kMaxMtu);
 
   if (!frame::ParseIpv4(cfg.local_ip.c_str(), &self->addr_.src_ip)) {
     return fail("local_ip 非法: " + cfg.local_ip);
@@ -138,6 +140,16 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
       self->rx_csum_offload_ = true;
     }
   }
+  // 端口 MTU 是 IP 层的（不含以太网头）：报文 + IPv4 20 + UDP 8。只在超过以太网默认的 1500
+  // 时才设——设得比 1500 小会把这个端口上别的流量也挡掉，没必要
+  const u32 ip_mtu = u32(self->mtu_ + frame::kIpv4Len + frame::kUdpLen);
+  if (ip_mtu > RTE_ETHER_MTU) {
+    if (ip_mtu > info.max_mtu) {
+      return fail("设备最大 MTU " + std::to_string(info.max_mtu) + " 装不下 " +
+                  std::to_string(ip_mtu) + "（xport 报文 " + std::to_string(self->mtu_) + " B）");
+    }
+    conf.rxmode.mtu = ip_mtu;
+  }
   // 收包中断要在 configure 时声明；不支持的 PMD 会在 configure / start 时报错
   if (cfg.rx_interrupt) conf.intr_conf.rxq = 1;
   rc = rte_eth_dev_configure(port, 1, 1, &conf);
@@ -154,8 +166,13 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
 
   char name[RTE_MEMPOOL_NAMESIZE];
   std::snprintf(name, sizeof name, "xport_p%u", unsigned(port));
+  // 数据区装得下一整帧（单段 mbuf，收发都不用拼链），再留 64 字节给驱动自己的前缀：virtio 按
+  // "以太网头 14 + VLAN 4 + virtio-net 头 12 + MTU"校验（virtio_ethdev.c:2258），只按 42 字节
+  // 帧头算会少 16 字节，rx 队列建不起来。默认 MTU 下就是 DPDK 的默认值
+  const std::size_t room = std::max<std::size_t>(RTE_MBUF_DEFAULT_DATAROOM,
+                                                 frame::kHeaderLen + self->mtu_ + 64);
   self->pool_ = rte_pktmbuf_pool_create(name, cfg.mbufs, /*cache=*/256, /*priv=*/0,
-                                        RTE_MBUF_DEFAULT_BUF_SIZE, socket);
+                                        u16(RTE_PKTMBUF_HEADROOM + room), socket);
   if (!self->pool_) return fail("mbuf 池创建失败: " + RteErr(rte_errno) + "（hugepage 够不够？）");
 
   rc = rte_eth_rx_queue_setup(port, 0, nrx, unsigned(socket), nullptr, self->pool_);
@@ -176,7 +193,7 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
   self->rxv_.assign(self->burst_, nullptr);
   // 多段 mbuf（巨帧、或某些 PMD 的 scatter rx）要先线性化。9 KB 覆盖巨帧，
   // 更大的按畸形包丢弃并计数，不静默截断。
-  self->scratch_.resize(9216);
+  self->scratch_.resize(std::max<std::size_t>(9216, frame::kHeaderLen + self->mtu_));
   return self;
 }
 

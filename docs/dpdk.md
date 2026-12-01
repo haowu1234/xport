@@ -141,6 +141,33 @@ vhost 端口的 `rx_wakeup_fd()` 返回 -1（不提供中断），其它设备�
 - 小消息场景要时延还是要 CPU，是调用方的选择；进一步可以做"最后一个包之后先自旋一小段再睡"
   的自适应策略，还没做。
 
+## 巨帧（可配置 MTU）
+
+`TransportConfig::mtu`、`DpdkConfig::mtu`、`UdpConfig::max_datagram` 都是"xport 报文长度"（UDP 载荷），
+默认 1400，范围 [512, 8972]——8972 = IP MTU 9000 − IPv4 20 − UDP 8。三处要设成同一个值，两端也要一致：
+没有路径 MTU 探测，路径装不下时 DPDK 后端（不分片）会静默丢包。
+
+- MSS 跟着 MTU 走：`mss = mtu − 32`；`initial_cwnd`（RFC 9002：min(10 × MSS, max(2 × MSS, 14720))）、
+  `min_cwnd`、`hystart_min_cwnd`、`drr_quantum` 若仍是默认值就按新 MSS 换算，显式改过的不动
+  （`Transport::NormalizeConfig`）。默认 MTU 下原样返回，仿真矩阵逐字节不变。
+- DPDK：mbuf 数据区 = 帧 + 64 字节余量（virtio 按"以太网头 14 + VLAN 4 + virtio-net 头 12 + MTU"校验，
+  只按 42 字节帧头算会少 16 字节、rx 队列建不起来）；报文 + 28 超过 1500 时才设端口 MTU，超过设备
+  `max_mtu` 时 Open 失败。
+- `xport_dpdk_bench --mtu` / `xport_udp_bench --mtu`。
+
+虚拟机里的结果（环境同上；512 MB × 5 次中位数，两轮）：
+
+| 后端 | MTU 1400 | MTU 8972 |
+|---|---|---|
+| DPDK，`--noverify` | 35061 / 39367 Mbps | 82415 / 90905 Mbps（约 2.3 倍） |
+| DPDK，带校验哈希 | 21267 / 21389 Mbps | 30471 / 30886 Mbps（约 1.45 倍） |
+| DPDK 裸端点（单向，同核收发） | 7.15 Mpps，79 Gbps 载荷，每包 140 ns | 1.73 Mpps，124 Gbps 载荷，每包 577 ns |
+| 内核 UDP 回环，VM（5 次） | 8183（7983 ~ 8296） | 18089（15033 ~ 18874） |
+| 内核 UDP 回环，M5 原生 macOS（5 次） | 4387（3899 ~ 4500） | 14346（13831 ~ 15361） |
+
+带校验哈希时提升小：哈希按字节算，包变大省不掉，现在它是循环里的大头。内核路径提升最大，因为它每包的
+固定成本（syscall）最重。
+
 ## 下一步
 
 - 真机 + 真网卡（mlx5 / ice / ENA）重测，并与内核 UDP 同机对比。

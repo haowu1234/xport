@@ -12,6 +12,7 @@ add_executable(xport_tests
   test_poller.cpp
   test_udp_frame.cpp
   test_zero_copy.cpp
+  test_mtu.cpp
 )
 # test_poller 里起了一个 std::thread；glibc 2.34 之前不显式链接 pthread 会在运行时报错
 find_package(Threads REQUIRED)

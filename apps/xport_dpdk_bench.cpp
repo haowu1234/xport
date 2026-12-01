@@ -5,7 +5,7 @@
 // 和 xport_udp_bench 的回环模式同构——这样两组数字的差别只来自 IO 后端。
 //
 // 测两件事：
-//   1. 裸端点吞吐：不跑协议，只用 DpdkEndpoint 单向灌 1380 B 报文。
+//   1. 裸端点吞吐：不跑协议，只用 DpdkEndpoint 单向灌满载报文（默认 1380 B，随 --mtu）。
 //      这是"IO 路径 + 一次编码 + 两次拷贝 + 校验和"的天花板。
 //   2. xport 全协议：大块传输，校验数据，报吞吐、重传和每种丢弃计数。
 //
@@ -163,7 +163,8 @@ struct Opts {
   double idle_s = 0;      // > 0：空闲连接跑这么多秒，只量 CPU
   int rpc_rounds = 0;     // > 0：小消息模式
   int pingpong = 0;       // > 0：两个线程各管一端，乒乓 N 次，量往返时延（含被包唤醒）
-  int server_cpu = 1;     // 乒乓服务端线程绑的核（主线程被 EAL 绑在 -l 指定的核上）
+  int server_cpu = 1;
+  std::size_t mtu = kMtu;  // xport 报文长度（两端、端点、Transport 一致）     // 乒乓服务端线程绑的核（主线程被 EAL 绑在 -l 指定的核上）
   std::size_t msg = 256;
   u32 gap_us = 1000;
 };
@@ -238,7 +239,7 @@ void Drain(DpdkEndpoint& a, DpdkEndpoint& b, Batch* scratch) {
 
 // ---- 1. 裸端点：A 单向灌 B，不跑协议 ----
 void RunRaw(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
-  const std::vector<u8> pkt = MakeData(1380, 99);  // 与 xport 满载报文同尺寸
+  const std::vector<u8> pkt = MakeData(o.mtu - kHeaderSize, 99);  // 与 xport 满载报文同尺寸
   Batch rx;
   rx.reserve(64);
   a.ResetCounters();
@@ -257,9 +258,9 @@ void RunRaw(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
     now = MonotonicUs();
   }
   const double s = double(now - t0) / 1e6;
-  std::printf("裸端点 A→B，1380 B 载荷，%.1f s：收 %.2f Mpps，%.0f Mbps（载荷），"
+  std::printf("裸端点 A→B，%zu B 载荷，%.1f s：收 %.2f Mpps，%.0f Mbps（载荷），"
               "发 %llu / 收 %llu，每包 %.0f ns（发+收同一核）\n",
-              s, double(got) / s / 1e6, double(bytes) * 8 / s / 1e6,
+              pkt.size(), s, double(got) / s / 1e6, double(bytes) * 8 / s / 1e6,
               (unsigned long long)a.sent(), (unsigned long long)got,
               got ? s * 1e9 / double(got) : 0.0);
   PrintCounters(Snap(a, b));
@@ -279,6 +280,7 @@ Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o, Waiter& w) {
   b.ResetCounters();
 
   TransportConfig tc;
+  tc.mtu = u32(o.mtu);
   tc.initial_max_data = o.window;
   tc.recv_window_bytes = o.window;
   tc.cc.algo = o.algo;
@@ -365,6 +367,7 @@ Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o, Waiter& w) {
 // 照常跑（ACK、PTO……）；sleep 模式下空闲时睡，这正是要量的：省下多少 CPU、多了多少时延。
 void RunRpc(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o, Waiter& w) {
   TransportConfig tc;
+  tc.mtu = u32(o.mtu);
   tc.initial_max_data = o.window;
   tc.recv_window_bytes = o.window;
   tc.cc.algo = o.algo;
@@ -448,6 +451,7 @@ void RunPingPong(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
     }
   }
   TransportConfig tc;
+  tc.mtu = u32(o.mtu);
   tc.initial_max_data = o.window;
   tc.recv_window_bytes = o.window;
   tc.cc.algo = o.algo;
@@ -545,8 +549,10 @@ void RunPingPong(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
 
 // ---- 4. 空闲连接：不发数据，只跑事件循环，量 CPU ----
 void RunIdle(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o, Waiter& w) {
-  Transport tx(a, TransportConfig{});
-  Transport rx(b, TransportConfig{});
+  TransportConfig tc;
+  tc.mtu = u32(o.mtu);
+  Transport tx(a, tc);
+  Transport rx(b, tc);
   a.ResetCounters();
   b.ResetCounters();
   if (w.poller) w.poller->ResetCounters();
@@ -606,6 +612,7 @@ int Usage() {
       "  --gap US         小消息间隔，默认 1000\n"
       "  --noverify       不做数据校验哈希（测纯协议吞吐）\n"
       "  --burst N        rx/tx burst 大小，默认 32\n"
+      "  --mtu B          xport 报文长度（UDP 载荷），默认 1400，巨帧 8972\n"
       "  --raw S          裸端点基准时长（秒），0 = 跳过，默认 2\n"
       "  --limit S        单次超时（秒），默认 60\n",
       kDefaultEal, kDefaultHotplug);
@@ -646,6 +653,7 @@ int main(int argc, char** argv) {
     else if (a == "--rpc" && has) o.rpc_rounds = std::atoi(argv[++i]);
     else if (a == "--pingpong" && has) o.pingpong = std::atoi(argv[++i]);
     else if (a == "--server-cpu" && has) o.server_cpu = std::atoi(argv[++i]);
+    else if (a == "--mtu" && has) o.mtu = std::size_t(std::atoi(argv[++i]));
     else if (a == "--msg" && has) o.msg = std::size_t(std::atoi(argv[++i]));
     else if (a == "--gap" && has) o.gap_us = u32(std::atoi(argv[++i]));
     else if (a == "--noverify") o.verify = false;
@@ -688,6 +696,7 @@ int main(int argc, char** argv) {
     DpdkConfig ca;
     ca.device = o.dev_a;
     ca.burst = o.burst;
+    ca.mtu = o.mtu;
     ca.udp_checksum = o.udp_checksum;
     ca.checksum_offload = o.offload;
     ca.zero_copy_tx = !o.copy_tx;

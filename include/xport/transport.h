@@ -37,6 +37,11 @@
 namespace xport {
 
 struct TransportConfig {
+  // 报文长度上限（UDP 载荷），范围 [kMinMtu, kMaxMtu]，越界会被钳住。两端必须一致——
+  // 没有路径 MTU 探测，路径装不下时 DPDK 后端（不分片）会静默丢包。巨帧要求端到端都支持。
+  // 改了它，cc 里依赖 MSS 的默认值（mss、initial_cwnd、min_cwnd、hystart_min_cwnd）和
+  // drr_quantum 会按新的 MSS 换算；显式改过的不动。见 Transport::NormalizeConfig。
+  u32 mtu = u32(kMtu);
   u32 ack_delay_us = 2000;      // ACK 合并窗口上限（稀疏流量兜底）
   u32 ack_every_n = 2;          // 每收到 N 个数据包立即回 ACK
   u64 initial_max_data = 2ull << 20;  // 初始流控窗口；无握手，两端静态约定
@@ -65,6 +70,9 @@ struct TransportConfig {
 
 class Transport {
  public:
+  // 钳住 mtu，并按它的 MSS 换算 cc 里仍是默认值的 MSS 相关参数（见 TransportConfig::mtu）。
+  // 默认 MTU 下原样返回。公开出来是为了让调用方（和测试）看到实际生效的配置。
+  static TransportConfig NormalizeConfig(const TransportConfig& in);
   // 仿真路径：内部把 SimLink 包成 SimEndpoint，调用方代码与之前完全一致。
   Transport(SimLink& link, u32 self, u32 peer, const TransportConfig& cfg = TransportConfig{});
   // 真实路径：直接绑定到一个已经 connect() 好的端点。
@@ -275,6 +283,9 @@ class Transport {
   void SendProbe(Time now);
   void RefillPacer(Time now);
   // 把已编码的 payload 封装成一个包发出去，并登记在途记录
+  // 本连接的载荷上限（随 cfg_.mtu）。types.h 里的 kMaxPayload 只是默认 MTU 下的值
+  std::size_t MaxPayload() const { return cfg_.mtu - kHeaderSize; }
+  std::size_t MaxStreamPayload() const { return MaxPayload() - 32; }
   // 出站报文缓冲：优先借 io_ 的（零拷贝，直接写进 mbuf / 批量发送缓冲），借不到就用 local。
   // 载荷从 pkt + kHeaderSize 开始写，头部最后由 EmitPacket 补在前面。
   u8* AcquirePacket(u8* local, bool* borrowed);
