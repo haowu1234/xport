@@ -168,45 +168,65 @@ void Transport::SendAck(Time now) {
   AckFrame a;
   a.delay_us = cfg_.ack_delay_us;
 
-  // 把位图压缩成降序区间（连续包号合并成一段，最多 16 段）。
-  // 按 64 位字跳跃，全零字一次跳过——否则窗口里几千个空洞会把扫描拖成线性。
-  if (has_recv_) {
-    long long bit = static_cast<long long>(recv_hi_ - recv_base_);
-    while (bit >= 0 && a.count < kMaxAckRanges) {
-      while (bit >= 0 && !RecvBit(std::size_t(bit))) {
-        const std::size_t w = std::size_t(bit) >> 6;
-        const unsigned off = unsigned(bit) & 63;
-        const u64 mask = (off == 63) ? ~0ull : ((1ull << (off + 1)) - 1ull);
-        if ((recv_bits_[w] & mask) == 0) {
-          bit = static_cast<long long>(w) * 64 - 1;  // 整个字都是 0，一次跳过
-        } else {
-          --bit;
-        }
-      }
-      if (bit < 0) break;
-      const u64 hi = recv_base_ + u64(bit);
-      // 向下找这段连续 1 的起点。全 1 的字同样一次跳过：不丢包时整个位图（16384 位）
-      // 就是一段连续 1，逐位走的话每个 ACK 要 16k 次迭代、几微秒——DPDK 后端上
-      // 它占了传输循环约三分之一的 CPU，而 cpubench 的接收路径没覆盖到"位图已满"。
-      long long lo = bit;
-      while (lo > 0) {
-        const std::size_t idx = std::size_t(lo - 1);
-        const std::size_t w = idx >> 6;
-        const unsigned off = unsigned(idx & 63);
-        const u64 mask = (off == 63) ? ~0ull : ((1ull << (off + 1)) - 1ull);
-        const u64 zeros = ~recv_bits_[w] & mask;  // 该字里 [0, off] 范围内的 0 位
-        if (zeros == 0) {
-          lo = static_cast<long long>(w * 64);  // [w*64, idx] 全是 1，整字跳过
+  // 把位图压缩成降序区间（连续包号合并成一段，最多 16 段）。在包号空间里从 recv_hi_
+  // 往下扫，连续 0 和连续 1 都按 64 位字整字跳过：不丢包时整张位图（16384 位）是一段
+  // 连续 1，逐位走的话每个 ACK 要 16k 次迭代。
+  //
+  // 环形寻址下，64 位字按包号对齐而不是按 recv_base_ 对齐。recv_base_ 所在的那个字里，
+  // 低于它的那些位属于窗口顶端的包号（满窗口时是置位的），扫到这个字时必须用 lo_off
+  // 把它们屏蔽掉，否则区间会越过下界、多确认一圈之前的包号。
+  if (has_recv_ && recv_set_ == recv_hi_ - recv_base_ + 1) {
+    // 窗口从下界到最高包号全部收到：一段区间，O(1)
+    a.lo[0] = recv_base_;
+    a.hi[0] = recv_hi_;
+    a.count = 1;
+  } else if (has_recv_) {
+    const auto bits_mask = [](unsigned lo_off, unsigned off) {  // [lo_off, off] 位
+      const u64 upto = (off == 63) ? ~0ull : ((1ull << (off + 1)) - 1ull);
+      return upto & ~((1ull << lo_off) - 1ull);
+    };
+    const auto lo_off_of = [this](u64 pn) {  // 与 recv_base_ 同字时，不能低于它
+      return ((pn ^ recv_base_) >> 6) == 0 ? unsigned(recv_base_ & 63) : 0u;
+    };
+    const long long base = static_cast<long long>(recv_base_);
+    long long p = static_cast<long long>(recv_hi_);
+    while (p >= base && a.count < kMaxAckRanges) {
+      // 向下越过连续 0，停在最近的一个 1 上
+      while (p >= base) {
+        const u64 up = u64(p);
+        const unsigned lo_off = lo_off_of(up);
+        const u64 ones = RecvWord(up) & bits_mask(lo_off, unsigned(up & 63));
+        if (ones == 0) {
+          p = static_cast<long long>((up & ~63ull) + lo_off) - 1;  // 整字（或到下界）都是 0
           continue;
         }
-        // 最高的那个 0 位之上到 idx 全是 1：连续段从它的下一位开始
-        lo = static_cast<long long>(w * 64 + std::size_t(63 - std::countl_zero(zeros)) + 1);
+        p = static_cast<long long>((up & ~63ull) + u64(63 - std::countl_zero(ones)));
         break;
       }
-      a.lo[a.count] = recv_base_ + u64(lo);
+      if (p < base) break;
+      const u64 hi = u64(p);
+      // 向下找这段连续 1 的起点
+      u64 lo = hi;
+      for (;;) {
+        const unsigned lo_off = lo_off_of(lo);
+        const u64 zeros = ~RecvWord(lo) & bits_mask(lo_off, unsigned(lo & 63));
+        if (zeros != 0) {  // 最高的那个 0 之上全是 1：连续段从它的下一位开始
+          lo = (lo & ~63ull) + u64(63 - std::countl_zero(zeros)) + 1;
+          break;
+        }
+        const u64 start = (lo & ~63ull) + lo_off;  // 本字（到下界为止）全是 1
+        // 正确时 start 恰好落在下界上；写成 <= 并钳到下界，是为了万一不变量被破坏
+        // 也不会一路扫到包号 0 以下、死循环
+        if (start <= recv_base_) {
+          lo = recv_base_;
+          break;
+        }
+        lo = start - 1;  // 接着看下一个字；它的最高位若是 0，下一轮会把起点定回 start
+      }
+      a.lo[a.count] = lo;
       a.hi[a.count] = hi;
       ++a.count;
-      bit = lo - 1;
+      p = static_cast<long long>(lo) - 1;
     }
   }
 
@@ -536,9 +556,7 @@ void Transport::OnPacket(Bytes pkt, Time now) {
     // 慢约 5 ns/包（cpubench OnPacket 69.5 → 75.2 ns），失败分支极少走到，撤销几乎没有成本。
     if (!recorded) {
       ++stats_.rx_range_full;
-      if (h.pkt_num >= recv_base_ && h.pkt_num < recv_base_ + kRecvBits) {
-        ClearRecv(std::size_t(h.pkt_num - recv_base_));
-      }
+      if (h.pkt_num >= recv_base_ && h.pkt_num < recv_base_ + kRecvBits) ClearRecv(h.pkt_num);
     }
 
     // ACK 触发：每 N 个包立即回，否则等合并窗口到期
@@ -557,40 +575,38 @@ void Transport::RecordRecv(u64 pn) {
   if (!has_recv_) {
     has_recv_ = true;
     std::fill(recv_bits_.begin(), recv_bits_.end(), 0);
+    recv_set_ = 0;
     recv_base_ = pn > (kRecvBits - 1) ? pn - (kRecvBits - 1) : 0;
     recv_hi_ = pn;
-    MarkRecv(std::size_t(pn - recv_base_));
+    MarkRecv(pn);
     return;
   }
   if (pn < recv_base_) return;  // 过老：对端会重传，接收端按 offset 幂等去重
   if (pn >= recv_base_ + kRecvBits) {
     const u64 new_base = pn - (kRecvBits - 1);
-    SlideRecvWindow(new_base - recv_base_);
+    // 滑出窗口的包号，它们的槽马上要分给 [旧下界 + kRecvBits, 新下界 + kRecvBits) 用
+    ClearRecvRange(recv_base_, new_base);
     recv_base_ = new_base;
   }
-  MarkRecv(std::size_t(pn - recv_base_));
+  MarkRecv(pn);
   if (pn > recv_hi_) recv_hi_ = pn;
 }
 
-// 位图整体右移 shift 位（时间推进）。shift 通常只有个位数，走位运算；
-// 大于一个字长时先按字搬移，避免逐位移 64 次。
-void Transport::SlideRecvWindow(u64 shift) {
-  const std::size_t words = recv_bits_.size();
-  if (shift >= kRecvBits) {
+void Transport::ClearRecvRange(u64 from_pn, u64 to_pn) {
+  if (to_pn - from_pn >= kRecvBits) {
     std::fill(recv_bits_.begin(), recv_bits_.end(), 0);
+    recv_set_ = 0;
     return;
   }
-  const std::size_t wshift = std::size_t(shift / 64);
-  const unsigned bshift = unsigned(shift % 64);
-  if (wshift) {
-    for (std::size_t i = 0; i + wshift < words; ++i) recv_bits_[i] = recv_bits_[i + wshift];
-    for (std::size_t i = words - wshift; i < words; ++i) recv_bits_[i] = 0;
-  }
-  if (bshift) {
-    for (std::size_t i = 0; i + 1 < words; ++i) {
-      recv_bits_[i] = (recv_bits_[i] >> bshift) | (recv_bits_[i + 1] << (64 - bshift));
-    }
-    recv_bits_[words - 1] >>= bshift;
+  // 按字清：稳态下每次只滑一两位，一次位与就完事
+  for (u64 p = from_pn; p < to_pn;) {
+    const unsigned off = unsigned(p & 63);
+    const u64 n = std::min<u64>(64 - off, to_pn - p);
+    const u64 m = (n == 64) ? ~0ull : (((1ull << n) - 1ull) << off);
+    u64& w = RecvWord(p);
+    recv_set_ -= u64(std::popcount(w & m));
+    w &= ~m;
+    p += n;
   }
 }
 
