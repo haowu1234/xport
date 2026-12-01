@@ -14,8 +14,8 @@
 //     （借出 mbuf 背书的缓冲），先测出拷贝占多少再决定值不值得改。
 //   * **单端口单队列**。和 UdpSocket 一样：单流永远在一个核上，多队列帮不上单流。
 //   * **静态邻居，不做 ARP**。对端 MAC 由调用方给。收到 ARP 请求不回，按"不是给我们的"计数。
-//   * **UDP 校验和默认软件计算**。xport 头里的 CRC 只覆盖头部 18 字节，不覆盖载荷，
-//     载荷的端到端完整性只能靠 UDP 校验和；可以关掉做 A/B，以后再换成网卡 offload。
+//   * **UDP 校验和优先交给网卡 offload**，不支持时软件计算。xport 头里的 CRC 只覆盖
+//     头部 18 字节，不覆盖载荷，载荷的端到端完整性只能靠 UDP 校验和，所以默认不关。
 //   * **发送队列满就丢**。tx_burst 没收下的 mbuf 直接释放并记 send_fail，交给 xport 的
 //     丢包恢复——与内核发送缓冲满返回 ENOBUFS 的语义一致。不重试：重试只会把背压
 //     藏起来，拥塞控制看不到。
@@ -58,7 +58,10 @@ struct DpdkConfig {
   // 填不满、表现为莫名其妙的收包丢失。2^n − 1 时 rte_mempool 内存最省。
   u32 mbufs = 8191;
   std::size_t burst = 32;       // 一次 rx/tx burst 的最大包数，与 UdpConfig::batch 同义
-  bool udp_checksum = true;     // 软件计算并校验 UDP 校验和
+  bool udp_checksum = true;     // UDP 校验和：发送时填、接收时验（false = 填 0、不验）
+  // 网卡（或 virtio 对端）支持 UDP 校验和 offload 时交给它做，不支持就退回软件计算。
+  // 发送只填伪头部分和；接收信任 RX_L4_CKSUM_GOOD / NONE，BAD 丢弃计数，UNKNOWN 才软件验。
+  bool checksum_offload = true;
 };
 
 class DpdkEndpoint final : public IoEndpoint {
@@ -93,6 +96,10 @@ class DpdkEndpoint final : public IoEndpoint {
   u64 rx_filtered() const { return rx_filtered_; }  // 不是给我们的（ARP、别的端口、分片……）
   u64 rx_malformed() const { return rx_malformed_; }
   u64 rx_bad_csum() const { return rx_bad_csum_; }
+  // 实际生效的 offload（配置要求 + 设备能力都满足才为 true），用于如实报告
+  bool tx_csum_offload() const { return tx_csum_offload_; }
+  bool rx_csum_offload() const { return rx_csum_offload_; }
+  u64 rx_csum_trusted() const { return rx_csum_trusted_; }  // 凭 offload 标志免于软件校验的包
   void ResetCounters() override;
 
  private:
@@ -106,6 +113,8 @@ class DpdkEndpoint final : public IoEndpoint {
   rte_mempool* pool_ = nullptr;
   frame::Addr addr_;          // 发送方向的地址（src = 本端，dst = 对端）
   bool udp_checksum_ = true;
+  bool tx_csum_offload_ = false;
+  bool rx_csum_offload_ = false;
   std::size_t burst_ = 32;
   u16 ip_id_ = 0;
 
@@ -120,6 +129,7 @@ class DpdkEndpoint final : public IoEndpoint {
   u64 rx_filtered_ = 0;
   u64 rx_malformed_ = 0;
   u64 rx_bad_csum_ = 0;
+  u64 rx_csum_trusted_ = 0;
   char err_[160] = {};
 };
 

@@ -106,10 +106,25 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
   }
   self->port_ = port;
 
-  // 全零配置：不开任何 offload、不开 RSS。原型先跑通最朴素的路径，offload 逐个加、逐个测
+  rte_eth_dev_info info;
+  int rc = rte_eth_dev_info_get(port, &info);
+  if (rc != 0) return fail("读设备信息失败: " + RteErr(rc));
+
+  // 不开 RSS（单队列）。只按设备能力开 UDP 校验和 offload；IPv4 头校验和只有 20 字节，
+  // 软件算几纳秒，vhost / virtio 也都不提供，不值得多一条分支。
   rte_eth_conf conf;
   std::memset(&conf, 0, sizeof conf);
-  int rc = rte_eth_dev_configure(port, 1, 1, &conf);
+  if (cfg.udp_checksum && cfg.checksum_offload) {
+    if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) {
+      conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_UDP_CKSUM;
+      self->tx_csum_offload_ = true;
+    }
+    if (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) {
+      conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_UDP_CKSUM;
+      self->rx_csum_offload_ = true;
+    }
+  }
+  rc = rte_eth_dev_configure(port, 1, 1, &conf);
   if (rc != 0) return fail("rte_eth_dev_configure 失败: " + RteErr(rc));
   self->configured_ = true;
 
@@ -171,13 +186,23 @@ bool DpdkEndpoint::Enqueue(Bytes pkt) {
     std::snprintf(err_, sizeof err_, "报文 %zu B 超出 mbuf 容量", pkt.size());
     return false;
   }
+  const frame::UdpCsum mode = !udp_checksum_     ? frame::UdpCsum::kNone
+                              : tx_csum_offload_ ? frame::UdpCsum::kPseudoHeader
+                                                 : frame::UdpCsum::kFull;
   const std::size_t n =
-      frame::Encode(addr_, pkt, ip_id_++, udp_checksum_, MutBytes(reinterpret_cast<u8*>(p), need));
+      frame::Encode(addr_, pkt, ip_id_++, mode, MutBytes(reinterpret_cast<u8*>(p), need));
   if (n != need) {  // 只可能是长度越界，上面已经挡住；兜底防静默发出半帧
     rte_pktmbuf_free(m);
     ++send_fail_;
     std::snprintf(err_, sizeof err_, "帧编码失败（%zu B）", pkt.size());
     return false;
+  }
+  if (mode == frame::UdpCsum::kPseudoHeader) {
+    // 网卡要靠 l2_len / l3_len 找到 UDP 头。RTE_MBUF_F_TX_IPV4 必须带上（UDP offload 的前提），
+    // 但不带 RTE_MBUF_F_TX_IP_CKSUM：IP 头校验和已经软件算好
+    m->l2_len = frame::kEthLen;
+    m->l3_len = frame::kIpv4Len;
+    m->ol_flags |= RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_UDP_CKSUM;
   }
   txq_[qcount_++] = m;
   return true;
@@ -241,9 +266,23 @@ std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
       f = Bytes(static_cast<const u8*>(d), m->pkt_len);
     }
 
+    // 开了 rx offload 时看网卡的结论：GOOD = 已验过；NONE = 校验和字段没算完，但数据完整性
+    // 已由对端保证（virtio 的 NEEDS_CSUM，此时字段里只是伪头部分和，软件验反而会误判）；
+    // BAD 直接丢；UNKNOWN 才自己验。
+    bool verify = udp_checksum_;
+    if (rx_csum_offload_) {
+      const u64 l4 = m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK;
+      if (l4 == RTE_MBUF_F_RX_L4_CKSUM_BAD) {
+        ++rx_bad_csum_;
+        continue;
+      }
+      if (l4 == RTE_MBUF_F_RX_L4_CKSUM_GOOD || l4 == RTE_MBUF_F_RX_L4_CKSUM_NONE) {
+        verify = false;
+        ++rx_csum_trusted_;
+      }
+    }
     Bytes payload;
-    const frame::Verdict v =
-        frame::Decode(f, addr_.src_ip, addr_.src_port, udp_checksum_, &payload);
+    const frame::Verdict v = frame::Decode(f, addr_.src_ip, addr_.src_port, verify, &payload);
     switch (v) {
       case frame::Verdict::kOk:
         break;
@@ -277,7 +316,7 @@ std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
 void DpdkEndpoint::ResetCounters() {
   IoEndpoint::ResetCounters();
   rx_bursts_ = tx_bursts_ = tx_nombuf_ = 0;
-  rx_filtered_ = rx_malformed_ = rx_bad_csum_ = 0;
+  rx_filtered_ = rx_malformed_ = rx_bad_csum_ = rx_csum_trusted_ = 0;
 }
 
 }  // namespace xport

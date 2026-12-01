@@ -143,6 +143,7 @@ struct Opts {
   u64 window = 4ull << 20;
   CcAlgo algo = CcAlgo::kCubic;
   bool udp_checksum = true;
+  bool offload = true;
   bool verify = true;
   std::size_t burst = 32;
   double raw_s = 2.0;
@@ -151,6 +152,7 @@ struct Opts {
 
 struct EpCounters {
   u64 send_fail = 0, tx_nombuf = 0, rx_filtered = 0, rx_malformed = 0, rx_bad_csum = 0;
+  u64 rx_csum_trusted = 0;
   u64 tx_bursts = 0, rx_bursts = 0, empty_polls = 0;
 };
 
@@ -161,6 +163,7 @@ EpCounters Snap(const DpdkEndpoint& a, const DpdkEndpoint& b) {
   c.rx_filtered = a.rx_filtered() + b.rx_filtered();
   c.rx_malformed = a.rx_malformed() + b.rx_malformed();
   c.rx_bad_csum = a.rx_bad_csum() + b.rx_bad_csum();
+  c.rx_csum_trusted = a.rx_csum_trusted() + b.rx_csum_trusted();
   c.tx_bursts = a.tx_bursts() + b.tx_bursts();
   c.rx_bursts = a.rx_bursts() + b.rx_bursts();
   c.empty_polls = a.empty_polls() + b.empty_polls();
@@ -169,10 +172,12 @@ EpCounters Snap(const DpdkEndpoint& a, const DpdkEndpoint& b) {
 
 void PrintCounters(const EpCounters& c) {
   std::printf("   端点: 发送丢弃 %llu（其中 mbuf 耗尽 %llu）| 收到但过滤 %llu、畸形 %llu、"
-              "UDP 校验和错 %llu | tx burst %llu、rx burst %llu（空 %llu）\n",
+              "UDP 校验和错 %llu、凭 offload 免验 %llu | "
+              "tx burst %llu、rx burst %llu（空 %llu）\n",
               (unsigned long long)c.send_fail, (unsigned long long)c.tx_nombuf,
               (unsigned long long)c.rx_filtered, (unsigned long long)c.rx_malformed,
-              (unsigned long long)c.rx_bad_csum, (unsigned long long)c.tx_bursts,
+              (unsigned long long)c.rx_bad_csum, (unsigned long long)c.rx_csum_trusted,
+              (unsigned long long)c.tx_bursts,
               (unsigned long long)c.rx_bursts, (unsigned long long)c.empty_polls);
 }
 
@@ -316,6 +321,7 @@ int Usage() {
       "  --window MB      流控/接收窗口，默认 4\n"
       "  --cc ALGO        cubic|reno|bbr|bbr2|bbr3|copa，默认 cubic\n"
       "  --no-csum        不算 UDP 校验和（A/B 对照，测校验和成本）\n"
+      "  --no-offload     设备支持也不用校验和 offload，一律软件算（A/B 对照）\n"
       "  --noverify       不做数据校验哈希（测纯协议吞吐）\n"
       "  --burst N        rx/tx burst 大小，默认 32\n"
       "  --raw S          裸端点基准时长（秒），0 = 跳过，默认 2\n"
@@ -342,6 +348,7 @@ int main(int argc, char** argv) {
     else if (a == "--streams" && has) o.streams = std::max(1, std::atoi(argv[++i]));
     else if (a == "--window" && has) o.window = u64(std::atof(argv[++i]) * 1048576.0);
     else if (a == "--no-csum") o.udp_checksum = false;
+    else if (a == "--no-offload") o.offload = false;
     else if (a == "--noverify") o.verify = false;
     else if (a == "--burst" && has) o.burst = std::size_t(std::atoi(argv[++i]));
     else if (a == "--raw" && has) o.raw_s = std::atof(argv[++i]);
@@ -383,6 +390,7 @@ int main(int argc, char** argv) {
     ca.device = o.dev_a;
     ca.burst = o.burst;
     ca.udp_checksum = o.udp_checksum;
+    ca.checksum_offload = o.offload;
     DpdkConfig cb = ca;
     cb.device = o.dev_b;
     cb.local_ip = ca.peer_ip;
@@ -423,8 +431,14 @@ int main(int argc, char** argv) {
                     m.b[4], m.b[5]);
       return std::string(s);
     };
-    std::printf("=== xport DPDK 基准（单线程忙轮询，UDP 校验和%s，burst %zu）===\n",
-                o.udp_checksum ? "软件计算" : "关闭", o.burst);
+    // 实际生效的校验和方式如实报告：要求 offload 但设备不支持时会退回软件
+    const auto csum = [&o](const DpdkEndpoint& e) {
+      if (!o.udp_checksum) return std::string("关闭");
+      return std::string("发") + (e.tx_csum_offload() ? "offload" : "软件") + "/收" +
+             (e.rx_csum_offload() ? "offload" : "软件");
+    };
+    std::printf("=== xport DPDK 基准（单线程忙轮询，burst %zu）===\n", o.burst);
+    std::printf("UDP 校验和：A %s，B %s\n", csum(*a).c_str(), csum(*b).c_str());
     std::printf("A %s port %u %s  ↔  B %s port %u %s\n\n", o.dev_a.c_str(),
                 unsigned(a->port_id()), mac(a->local_mac()).c_str(), o.dev_b.c_str(),
                 unsigned(b->port_id()), mac(b->local_mac()).c_str());

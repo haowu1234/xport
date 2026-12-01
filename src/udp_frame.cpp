@@ -39,12 +39,15 @@ u64 SumNative(const u8* p, std::size_t n, u64 acc) {
   return acc;
 }
 
-u16 Finish(u64 acc) {
+// 折叠成 16 位并换回主机序；invert=false 时不取反（伪头部分和）
+u16 Fold(u64 acc, bool invert) {
   while (acc >> 16) acc = (acc & 0xFFFF) + (acc >> 16);
-  u16 v = u16(~acc & 0xFFFF);
+  u16 v = u16((invert ? ~acc : acc) & 0xFFFF);
   if constexpr (std::endian::native == std::endian::little) v = u16((v << 8) | (v >> 8));
   return v;
 }
+
+u16 Finish(u64 acc) { return Fold(acc, true); }
 
 // UDP 伪头：源 IP、目的 IP、0、协议号、UDP 长度。不在线上传输，但参与校验和。
 u64 PseudoHeaderSum(u32 src_ip, u32 dst_ip, u16 udp_len) {
@@ -61,7 +64,7 @@ u64 PseudoHeaderSum(u32 src_ip, u32 dst_ip, u16 udp_len) {
 
 u16 InetChecksum(Bytes data) { return Finish(SumNative(data.data(), data.size(), 0)); }
 
-std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, bool udp_checksum, MutBytes out) {
+std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, UdpCsum csum, MutBytes out) {
   const std::size_t udp_len = kUdpLen + payload.size();
   const std::size_t ip_len = kIpv4Len + udp_len;
   if (ip_len > 0xFFFF) return 0;
@@ -95,13 +98,16 @@ std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, bool udp_checksum, M
   WriteBE16(udp + 6, 0);
   if (!payload.empty()) std::memcpy(udp + kUdpLen, payload.data(), payload.size());
 
-  if (udp_checksum) {
+  if (csum == UdpCsum::kFull) {
     u64 acc = PseudoHeaderSum(a.src_ip, a.dst_ip, u16(udp_len));
     acc = SumNative(udp, udp_len, acc);
     u16 c = Finish(acc);
     // 算出来恰好是 0 时要发 0xFFFF（反码里的另一个零）：0 在 UDP 里表示"没算校验和"
     if (c == 0) c = 0xFFFF;
     WriteBE16(udp + 6, c);
+  } else if (csum == UdpCsum::kPseudoHeader) {
+    // 网卡从 UDP 头开始把整段（含这个字段）求反码和再取反，正好等于完整校验和
+    WriteBE16(udp + 6, Fold(PseudoHeaderSum(a.src_ip, a.dst_ip, u16(udp_len)), false));
   }
   return total;
 }
