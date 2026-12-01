@@ -86,6 +86,15 @@ if(XPORT_WITH_DPDK)
   # 所以 -Wpedantic 不会对 DPDK 自己的头文件报警告
   target_link_libraries(xport_dpdk PUBLIC xport PRIVATE PkgConfig::DPDK)
   xport_set_warnings(xport_dpdk)
+  # vhost 上的收包中断要读空对端的 kick eventfd（vhost 驱动自己不读，fd 会一直可读），
+  # 得调 rte_eth_vhost_get_vid_from_port_id。它在驱动库 librte_net_vhost 里，而 libdpdk.pc
+  # 不带驱动库（共享构建里驱动是 EAL 运行时加载的插件），只能单独找。找不到时 vhost 端口
+  # 不提供收包中断（rx_wakeup_fd 返回 -1），其它设备不受影响。
+  find_library(XPORT_RTE_NET_VHOST rte_net_vhost HINTS ${DPDK_LIBRARY_DIRS})
+  if(XPORT_RTE_NET_VHOST)
+    target_link_libraries(xport_dpdk PRIVATE ${XPORT_RTE_NET_VHOST})
+    target_compile_definitions(xport_dpdk PRIVATE XPORT_DPDK_NET_VHOST=1)
+  endif()
 endif()
 
 if(XPORT_BUILD_APPS)

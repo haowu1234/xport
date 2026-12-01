@@ -12,16 +12,22 @@
 // 默认设备是纯软件的，不需要网卡，虚拟机里就能跑；但虚拟机里的数字**只说明功能通了**，
 // 不能当性能结论——要在真机 + 真网卡上重测。需要 root（或 hugepage 权限）。
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "xport/dpdk.h"
+#include "xport/poller.h"
 #include "xport/transport.h"
 
 using namespace xport;
@@ -150,6 +156,44 @@ struct Opts {
   std::size_t burst = 32;
   double raw_s = 2.0;
   double limit_s = 60.0;
+  // 等待方式：false = 忙轮询（默认）；true = 这一轮没收到包就开收包中断、
+  // 按 Transport::NextWakeup() 睡进 Poller，来包被唤醒
+  bool sleep = false;
+  u32 spin_us = 50;
+  double idle_s = 0;      // > 0：空闲连接跑这么多秒，只量 CPU
+  int rpc_rounds = 0;     // > 0：小消息模式
+  int pingpong = 0;       // > 0：两个线程各管一端，乒乓 N 次，量往返时延（含被包唤醒）
+  int server_cpu = 1;     // 乒乓服务端线程绑的核（主线程被 EAL 绑在 -l 指定的核上）
+  std::size_t msg = 256;
+  u32 gap_us = 1000;
+};
+
+// 已排序的样本取分位数（最近秩，不插值）
+double Percentile(const std::vector<double>& sorted, double q) {
+  return sorted.empty() ? 0.0 : sorted[std::size_t(q * double(sorted.size() - 1))];
+}
+
+double CpuMs() {
+  timespec ts;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+  return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1e6;
+}
+
+// 没事可做时的等待。sleep 模式：两端都开收包中断（开完各自补收一次，补到包就不睡），
+// 睡到截止时刻或被包叫醒，醒来关中断。spin 模式什么都不做，调用方接着轮询。
+struct Waiter {
+  DpdkEndpoint& a;
+  DpdkEndpoint& b;
+  Poller* poller = nullptr;  // nullptr = spin 模式
+  u32 spin_us = 50;
+
+  void Idle(Time deadline, Time now) {
+    if (poller == nullptr) return;
+    const bool ok = a.ArmRxWakeup() && b.ArmRxWakeup();
+    if (ok) poller->WaitUntil(deadline, now, spin_us);
+    a.DisarmRxWakeup();
+    b.DisarmRxWakeup();
+  }
 };
 
 struct EpCounters {
@@ -229,7 +273,7 @@ struct Result {
   EpCounters ep;
 };
 
-Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
+Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o, Waiter& w) {
   Result r;
   a.ResetCounters();
   b.ResetCounters();
@@ -269,16 +313,18 @@ Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
     now = MonotonicUs() - t0;
     tx.Tick(now);
     rx.Tick(now);
+    std::size_t got = 0;
     if (o.copy_rx) {
       const std::size_t n1 = a.Recv(&ba, now);
       for (std::size_t i = 0; i < n1; ++i) tx.OnPacket(Bytes(ba[i].data), now);
       const std::size_t n2 = b.Recv(&bb, now);
       for (std::size_t i = 0; i < n2; ++i) rx.OnPacket(Bytes(bb[i].data), now);
+      got = n1 + n2;
     } else {
       // 零拷贝：报文直接从 mbuf 解析，回调返回后 mbuf 才释放
-      tx.PollRecv(now);
-      rx.PollRecv(now);
+      got = tx.PollRecv(now) + rx.PollRecv(now);
     }
+    if (got == 0) w.Idle(std::min({tx.NextWakeup(), rx.NextWakeup(), limit}), now);
     for (int k = 0; k < o.streams; ++k) {
       for (;;) {
         Bytes v = rx.Peek(sids[std::size_t(k)]);
@@ -314,6 +360,224 @@ Result RunXport(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
   return r;
 }
 
+// ---- 3. 小消息：每 gap 发一条 msg 字节的消息，量单向交付时延和 CPU 占用 ----
+// 时延 = 发送端 Write 到接收端拿全这条消息（同一进程同一时钟，单向）。消息之间事件循环
+// 照常跑（ACK、PTO……）；sleep 模式下空闲时睡，这正是要量的：省下多少 CPU、多了多少时延。
+void RunRpc(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o, Waiter& w) {
+  TransportConfig tc;
+  tc.initial_max_data = o.window;
+  tc.recv_window_bytes = o.window;
+  tc.cc.algo = o.algo;
+  Transport tx(a, tc);
+  Transport rx(b, tc);
+  const u32 sid = tx.OpenStream();
+  const std::vector<u8> msg = MakeData(o.msg, 5);
+  a.ResetCounters();
+  b.ResetCounters();
+  if (w.poller) w.poller->ResetCounters();
+
+  std::vector<double> lat;
+  lat.reserve(std::size_t(o.rpc_rounds));
+  const Time t0 = MonotonicUs();
+  const double cpu0 = CpuMs();
+  const Time limit = Time(o.limit_s * 1e6);
+  Time now = 0;
+  bool ok = true;
+  const auto turn = [&](Time cap) -> std::size_t {  // 返回这一轮交付给应用的字节数
+    now = MonotonicUs() - t0;
+    tx.Tick(now);
+    rx.Tick(now);
+    const std::size_t got = tx.PollRecv(now) + rx.PollRecv(now);
+    std::size_t bytes = 0;
+    for (Bytes v = rx.Peek(sid); !v.empty(); v = rx.Peek(sid)) {
+      bytes += v.size();
+      rx.Consume(sid, v.size());
+    }
+    if (got == 0) w.Idle(std::min({tx.NextWakeup(), rx.NextWakeup(), cap}), now);
+    return bytes;
+  };
+  for (int r = 0; r < o.rpc_rounds && now < limit; ++r) {
+    const Time start = MonotonicUs() - t0;
+    tx.Write(sid, Bytes(msg));
+    std::size_t have = 0;
+    while (have < msg.size() && now < limit) have += turn(limit);
+    if (have != msg.size()) ok = false;
+    lat.push_back(double(MonotonicUs() - t0 - start));
+    const Time until = start + o.gap_us;
+    while (now < until && now < limit) {
+      if (turn(until) != 0) ok = false;  // 间隔里不该再有数据
+    }
+  }
+  const double wall_ms = double(MonotonicUs() - t0) / 1000.0;
+  const double cpu_ms = CpuMs() - cpu0;
+  std::sort(lat.begin(), lat.end());
+  const auto pct = [&](double q) { return Percentile(lat, q); };
+  std::printf("小消息 %zu B × %zu 条，间隔 %u us（%s）：单向时延 p50 %.0f us、p99 %.0f us、最大 %.0f us；"
+              "CPU %.1f ms / 墙钟 %.1f ms = %.0f%%%s\n",
+              o.msg, lat.size(), o.gap_us, w.poller ? "sleep" : "spin", pct(0.5), pct(0.99),
+              lat.empty() ? 0.0 : lat.back(), cpu_ms, wall_ms, 100.0 * cpu_ms / wall_ms,
+              ok ? "" : "  !! 数据不完整");
+}
+
+double ThreadCpuMs() {
+  timespec ts;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  return double(ts.tv_sec) * 1000.0 + double(ts.tv_nsec) / 1e6;
+}
+
+// 单个端点的等待：sleep 模式下开本端中断，睡到截止时刻或被包叫醒
+void IdleOne(DpdkEndpoint& e, Poller* poller, Time deadline, Time now, u32 spin_us) {
+  if (poller == nullptr) return;
+  if (e.ArmRxWakeup()) poller->WaitUntil(deadline, now, spin_us);
+  e.DisarmRxWakeup();
+}
+
+// ---- 3b. 乒乓：两个线程各管一端 ----
+// 小消息模式里收发两端在同一个线程，发的时候线程本来就醒着，量不到"睡着时被包叫醒"。
+// 这里 A 端（主线程）发一条消息、等 B 端（另一个线程）原样回、记往返时延，再隔 gap 发下一条；
+// 两个线程各自空闲时开中断睡。每个线程只碰自己的端点和 Transport。
+void RunPingPong(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o) {
+  std::string err;
+  std::unique_ptr<Poller> pa, pb;
+  if (o.sleep) {
+    pa = Poller::Create(&err);
+    pb = Poller::Create(&err);
+    if (!pa || !pb || !pa->Add(a.rx_wakeup_fd(), &err) || !pb->Add(b.rx_wakeup_fd(), &err)) {
+      std::printf("乒乓：Poller 创建失败：%s\n", err.c_str());
+      return;
+    }
+  }
+  TransportConfig tc;
+  tc.initial_max_data = o.window;
+  tc.recv_window_bytes = o.window;
+  tc.cc.algo = o.algo;
+  Transport ta(a, tc);
+  Transport tb(b, tc);
+  const u32 sa = ta.OpenStream();  // A → B
+  const u32 sb = tb.OpenStream();  // B → A
+  const std::vector<u8> msg = MakeData(o.msg, 7);
+  a.ResetCounters();
+  b.ResetCounters();
+
+  const Time t0 = MonotonicUs();
+  std::atomic<bool> stop{false};
+  double cpu_b = 0;
+  std::size_t echoed = 0;
+  // 服务端：收满一条就原样回。睡眠上限 10 ms，好看到停止标志
+  std::thread server([&] {
+    const double c0 = ThreadCpuMs();
+    std::size_t have = 0;
+    while (!stop.load(std::memory_order_relaxed)) {
+      const Time now = MonotonicUs() - t0;
+      tb.Tick(now);
+      const std::size_t got = tb.PollRecv(now);
+      for (Bytes v = tb.Peek(sa); !v.empty(); v = tb.Peek(sa)) {
+        have += v.size();
+        tb.Consume(sa, v.size());
+      }
+      while (have >= msg.size()) {
+        tb.Write(sb, Bytes(msg));
+        have -= msg.size();
+        ++echoed;
+      }
+      if (got == 0) {
+        IdleOne(b, pb.get(), std::min(tb.NextWakeup(), now + 10'000), now, o.spin_us);
+      }
+    }
+    cpu_b = ThreadCpuMs() - c0;
+  });
+  // std::thread 继承创建者的亲和性：EAL 把主线程绑在 core 0，不改的话两个忙轮询线程挤在
+  // 同一个核上轮流跑，往返时延变成调度时间片（实测 p50 6 ms）
+  {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(o.server_cpu, &set);
+    const int rc = pthread_setaffinity_np(server.native_handle(), sizeof set, &set);
+    if (rc != 0) std::printf("乒乓：服务端线程绑核 %d 失败（%d），结果会受同核调度影响\n", o.server_cpu, rc);
+  }
+
+  const double c0 = ThreadCpuMs();
+  std::vector<double> rtt;
+  const Time limit = Time(o.limit_s * 1e6);
+  Time now = 0;
+  const auto turn = [&](Time cap) -> std::size_t {
+    now = MonotonicUs() - t0;
+    ta.Tick(now);
+    const std::size_t got = ta.PollRecv(now);
+    std::size_t bytes = 0;
+    for (Bytes v = ta.Peek(sb); !v.empty(); v = ta.Peek(sb)) {
+      bytes += v.size();
+      ta.Consume(sb, v.size());
+    }
+    if (got == 0) IdleOne(a, pa.get(), std::min(ta.NextWakeup(), cap), now, o.spin_us);
+    return bytes;
+  };
+  for (int r = 0; r < o.pingpong && now < limit; ++r) {
+    const Time start = MonotonicUs() - t0;
+    ta.Write(sa, Bytes(msg));
+    std::size_t have = 0;
+    while (have < msg.size() && now < limit) have += turn(limit);
+    rtt.push_back(double(MonotonicUs() - t0 - start));
+    const Time until = start + o.gap_us;
+    while (now < until && now < limit) turn(until);
+  }
+  const double cpu_a = ThreadCpuMs() - c0;
+  const double wall_ms = double(MonotonicUs() - t0) / 1000.0;
+  stop.store(true);
+  server.join();
+
+  std::sort(rtt.begin(), rtt.end());
+  const auto pct = [&](double q) { return Percentile(rtt, q); };
+  std::printf("乒乓 %zu B × %zu 次，间隔 %u us（%s）：往返 p50 %.0f us、p99 %.0f us、最大 %.0f us；"
+              "CPU 客户端 %.0f%%、服务端 %.0f%%（墙钟 %.0f ms）；回显 %zu 条\n",
+              o.msg, rtt.size(), o.gap_us, o.sleep ? "sleep" : "spin", pct(0.5), pct(0.99),
+              rtt.empty() ? 0.0 : rtt.back(), 100.0 * cpu_a / wall_ms, 100.0 * cpu_b / wall_ms,
+              wall_ms, echoed);
+  if (pa) {
+    std::printf("   客户端：睡 %llu 次（被包叫醒 %llu、超时 %llu）；服务端：睡 %llu 次（被包叫醒 %llu、超时 %llu）"
+                "；开完补收到包放弃睡眠 A %llu / B %llu\n",
+                (unsigned long long)pa->waits(), (unsigned long long)pa->io_wakeups(),
+                (unsigned long long)pa->timeouts(), (unsigned long long)pb->waits(),
+                (unsigned long long)pb->io_wakeups(), (unsigned long long)pb->timeouts(),
+                (unsigned long long)a.rx_arm_aborts(), (unsigned long long)b.rx_arm_aborts());
+  }
+}
+
+// ---- 4. 空闲连接：不发数据，只跑事件循环，量 CPU ----
+void RunIdle(DpdkEndpoint& a, DpdkEndpoint& b, const Opts& o, Waiter& w) {
+  Transport tx(a, TransportConfig{});
+  Transport rx(b, TransportConfig{});
+  a.ResetCounters();
+  b.ResetCounters();
+  if (w.poller) w.poller->ResetCounters();
+  const Time t0 = MonotonicUs();
+  const double cpu0 = CpuMs();
+  const Time end = Time(o.idle_s * 1e6);
+  u64 loops = 0;
+  for (Time now = 0; now < end; now = MonotonicUs() - t0) {
+    tx.Tick(now);
+    rx.Tick(now);
+    const std::size_t got = tx.PollRecv(now) + rx.PollRecv(now);
+    if (got == 0) w.Idle(std::min({tx.NextWakeup(), rx.NextWakeup(), end}), now);
+    ++loops;
+  }
+  const double wall_ms = double(MonotonicUs() - t0) / 1000.0;
+  const double cpu_ms = CpuMs() - cpu0;
+  std::printf("空闲 %.1f s（%s）：CPU %.1f ms / 墙钟 %.1f ms = %.1f%%，事件循环 %llu 轮\n",
+              o.idle_s, w.poller ? "sleep" : "spin", cpu_ms, wall_ms, 100.0 * cpu_ms / wall_ms,
+              (unsigned long long)loops);
+}
+
+void PrintWaitStats(const Waiter& w) {
+  if (w.poller == nullptr) return;
+  std::printf("   等待: 睡 %llu 次（被包叫醒 %llu、超时 %llu），截止时刻太近而自旋 %llu 次 | "
+              "开中断 A %llu / B %llu，开完补收到包放弃睡眠 A %llu / B %llu\n",
+              (unsigned long long)w.poller->waits(), (unsigned long long)w.poller->io_wakeups(),
+              (unsigned long long)w.poller->timeouts(), (unsigned long long)w.poller->spins(),
+              (unsigned long long)w.a.rx_arms(), (unsigned long long)w.b.rx_arms(),
+              (unsigned long long)w.a.rx_arm_aborts(), (unsigned long long)w.b.rx_arm_aborts());
+}
+
 int Usage() {
   std::printf(
       "用法: sudo xport_dpdk_bench [选项]\n"
@@ -332,6 +596,14 @@ int Usage() {
       "  --no-offload     设备支持也不用校验和 offload，一律软件算（A/B 对照）\n"
       "  --copy-rx        收包先拷进 Batch 再交给协议（旧路径，A/B 对照零拷贝）\n"
       "  --copy-tx        发包不借 mbuf，先编在本地缓冲再拷进去（A/B 对照零拷贝）\n"
+      "  --wait MODE      spin = 忙轮询（默认）；sleep = 空闲时开收包中断、按 NextWakeup 睡\n"
+      "  --spin-us US     sleep 模式下截止时刻不到这么近就自旋不睡，默认 50\n"
+      "  --idle S         空闲连接跑 S 秒，只量 CPU 占用（不跑吞吐）\n"
+      "  --rpc N          小消息模式：发 N 条，量单向交付时延和 CPU（不跑吞吐）\n"
+      "  --pingpong N     两个线程各管一端，乒乓 N 次，量往返时延（sleep 下含被包唤醒）\n"
+      "  --server-cpu C   乒乓服务端线程绑的核，默认 1（不能与 EAL -l 的核相同）\n"
+      "  --msg B          小消息长度，默认 256\n"
+      "  --gap US         小消息间隔，默认 1000\n"
       "  --noverify       不做数据校验哈希（测纯协议吞吐）\n"
       "  --burst N        rx/tx burst 大小，默认 32\n"
       "  --raw S          裸端点基准时长（秒），0 = 跳过，默认 2\n"
@@ -361,6 +633,21 @@ int main(int argc, char** argv) {
     else if (a == "--no-offload") o.offload = false;
     else if (a == "--copy-rx") o.copy_rx = true;
     else if (a == "--copy-tx") o.copy_tx = true;
+    else if (a == "--wait" && has) {
+      const std::string m = argv[++i];
+      if (m != "spin" && m != "sleep") {
+        std::printf("--wait 只能是 spin 或 sleep\n");
+        return 2;
+      }
+      o.sleep = m == "sleep";
+    }
+    else if (a == "--spin-us" && has) o.spin_us = u32(std::atoi(argv[++i]));
+    else if (a == "--idle" && has) o.idle_s = std::atof(argv[++i]);
+    else if (a == "--rpc" && has) o.rpc_rounds = std::atoi(argv[++i]);
+    else if (a == "--pingpong" && has) o.pingpong = std::atoi(argv[++i]);
+    else if (a == "--server-cpu" && has) o.server_cpu = std::atoi(argv[++i]);
+    else if (a == "--msg" && has) o.msg = std::size_t(std::atoi(argv[++i]));
+    else if (a == "--gap" && has) o.gap_us = u32(std::atoi(argv[++i]));
     else if (a == "--noverify") o.verify = false;
     else if (a == "--burst" && has) o.burst = std::size_t(std::atoi(argv[++i]));
     else if (a == "--raw" && has) o.raw_s = std::atof(argv[++i]);
@@ -404,6 +691,7 @@ int main(int argc, char** argv) {
     ca.udp_checksum = o.udp_checksum;
     ca.checksum_offload = o.offload;
     ca.zero_copy_tx = !o.copy_tx;
+    ca.rx_interrupt = o.sleep;
     DpdkConfig cb = ca;
     cb.device = o.dev_b;
     cb.local_ip = ca.peer_ip;
@@ -450,11 +738,46 @@ int main(int argc, char** argv) {
       return std::string("发") + (e.tx_csum_offload() ? "offload" : "软件") + "/收" +
              (e.rx_csum_offload() ? "offload" : "软件");
     };
-    std::printf("=== xport DPDK 基准（单线程忙轮询，burst %zu）===\n", o.burst);
+    std::printf("=== xport DPDK 基准（单线程，%s，burst %zu）===\n",
+                o.sleep ? "空闲时收包中断休眠" : "忙轮询", o.burst);
     std::printf("UDP 校验和：A %s，B %s\n", csum(*a).c_str(), csum(*b).c_str());
     std::printf("A %s port %u %s  ↔  B %s port %u %s\n\n", o.dev_a.c_str(),
                 unsigned(a->port_id()), mac(a->local_mac()).c_str(), o.dev_b.c_str(),
                 unsigned(b->port_id()), mac(b->local_mac()).c_str());
+
+    // sleep 模式：两端的队列中断 fd 都注册进 Poller。vhost 要等对端连上才有 fd，所以放在链路起来之后
+    std::unique_ptr<Poller> poller;
+    if (o.sleep) {
+      poller = Poller::Create(&err);
+      const long long fa = a->rx_wakeup_fd(), fb = b->rx_wakeup_fd();
+      if (!poller || fa < 0 || fb < 0 || !poller->Add(fa, &err) || !poller->Add(fb, &err)) {
+        std::printf("收包中断不可用（A fd %lld，B fd %lld）：%s\n", fa, fb, err.c_str());
+        return 1;
+      }
+      std::printf("收包中断：A fd %lld，B fd %lld，Poller 后端 %s\n\n", fa, fb, poller->backend());
+    }
+    Waiter waiter{*a, *b, poller.get(), o.spin_us};
+
+    if (o.idle_s > 0 || o.rpc_rounds > 0 || o.pingpong > 0) {
+      if (o.pingpong > 0) {
+        if (poller) poller.reset();  // 乒乓每个线程用自己的 Poller
+        RunPingPong(*a, *b, o);
+        PrintCounters(Snap(*a, *b));
+      }
+      if (o.idle_s > 0) {
+        RunIdle(*a, *b, o, waiter);
+        PrintWaitStats(waiter);
+      }
+      if (o.rpc_rounds > 0) {
+        RunRpc(*a, *b, o, waiter);
+        PrintWaitStats(waiter);
+        PrintCounters(Snap(*a, *b));
+      }
+      a.reset();
+      b.reset();
+      DpdkCleanup();
+      return rc;
+    }
 
     Batch scratch;
     if (o.raw_s > 0) {
@@ -467,7 +790,8 @@ int main(int argc, char** argv) {
                 o.streams, double(o.window) / 1048576.0, o.runs);
     std::vector<Result> rs;
     for (int i = 0; i < o.runs; ++i) {
-      Result r = RunXport(*a, *b, o);
+      if (poller) poller->ResetCounters();
+      Result r = RunXport(*a, *b, o, waiter);
       std::printf("  #%d %8.1f Mbps  %8.1f ms  发 %llu 包  重传 %llu  判丢 %llu  PTO %llu  "
                   "SRTT %.3f ms  校验 %s%s\n",
                   i + 1, r.mbps, r.wall_ms, (unsigned long long)r.pkts,
@@ -475,6 +799,7 @@ int main(int argc, char** argv) {
                   (unsigned long long)r.pto, r.srtt_ms, r.ok ? "OK" : "FAIL",
                   r.complete ? "" : "  未跑完");
       PrintCounters(r.ep);
+      PrintWaitStats(waiter);
       if (!r.ok || !r.complete) rc = 1;
       rs.push_back(r);
       Drain(*a, *b, &scratch);
