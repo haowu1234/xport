@@ -359,6 +359,7 @@ CUBIC 的可信度不来自"跑得快"，来自**曲线能被独立算出**。�
 | [**cc-validation.html**](docs/cc-validation.html) | 拥塞控制正确性验证 · 逐事件降窗比例与理论曲线对照 |
 | [**benchmarks.md**](docs/benchmarks.md) | 仿真性能矩阵 · 丢包扫描 / 带宽扫描 / 多流 / CUBIC vs AIMD |
 | [**scaling.md**](docs/scaling.md) | 单流带宽上限分析 · 从 1 Gbps 到 400 G 的瓶颈推算 |
+| [**dpdk.md**](docs/dpdk.md) | DPDK 后端（原型）· 构建运行、设计取舍、同进程 vhost/virtio 的三个坑 |
 | [**event-loop.md**](docs/event-loop.md) | 空闲时睡下去 · `NextWakeup` 的设计、macOS 定时器合并、CPU 与吞吐 A/B、变异测试 |
 
 **关于验证方法**：CUBIC 的理论曲线由 Python 按 RFC 独立回算，不复用 C++ 实现。
