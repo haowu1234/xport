@@ -266,7 +266,19 @@ void Transport::SendProbe(Time now) {
   io_.SendQueued(Bytes(buf, hn + n), now);
 }
 
-void Transport::EmitPacket(const Seg* segs, u32 nseg, u32 bytes, const u8* payload,
+u8* Transport::AcquirePacket(u8* local, bool* borrowed) {
+  const MutBytes b = io_.AcquireTx(kMtu);
+  *borrowed = b.size() >= kMtu;
+  if (*borrowed) return b.data();
+  if (!b.empty()) io_.CommitTx(0, 0);  // 借到的比要的小：还回去，不用
+  return local;
+}
+
+void Transport::ReleasePacket(bool borrowed, Time now) {
+  if (borrowed) io_.CommitTx(0, now);
+}
+
+void Transport::EmitPacket(const Seg* segs, u32 nseg, u32 bytes, u8* pkt, bool borrowed,
                            std::size_t plen, Time now) {
   Header h;
   h.type = PacketType::kData;
@@ -274,17 +286,17 @@ void Transport::EmitPacket(const Seg* segs, u32 nseg, u32 bytes, const u8* paylo
   h.dst_cid = kDefaultCid;
   h.payload_len = u16(plen);
 
-  u8 buf[kMtu];
-  const std::size_t hn = EncodeHeader(h, MutBytes(buf, sizeof buf));
-  if (hn == 0) return;
-  std::memcpy(buf + hn, payload, plen);
+  // 载荷已经编在 pkt + kHeaderSize：头部定长，最后补在前面，不再整包拷一次
+  EncodeHeader(h, MutBytes(pkt, kHeaderSize));
 
   cc_.OnPacketSent(h.pkt_num);
   // 速率采样：在 inflight 增长之前拍快照，拍完再增长——快照记录的是"发出本包时"的状态
   const RateSnapshot snap = sampler_.OnPacketSent(now, inflight_, bytes);
   // 发送失败不是异常，而是又一个丢包源：登记在途，交给丢包检测 / PTO 重传。
   // 但必须计数——静默的本地丢弃和链路丢包在现象上一模一样，没有计数器就查不出来。
-  if (!io_.SendQueued(Bytes(buf, hn + plen), now)) ++stats_.send_fail;
+  const std::size_t len = kHeaderSize + plen;
+  const bool ok = borrowed ? io_.CommitTx(len, now) : io_.SendQueued(Bytes(pkt, len), now);
+  if (!ok) ++stats_.send_fail;
 
   Sent& s = Slot(h.pkt_num);
   s.pn = h.pkt_num;
@@ -316,12 +328,17 @@ void Transport::SendStreamPacket(u32 sid, u64 off, u32 len, Time now, bool retra
   f.data = st.data.View(off, len, scratch);
   f.fin = false;
 
-  u8 payload[kMaxPayload];
-  const std::size_t n = EncodeStream(MutBytes(payload, sizeof payload), f);
-  if (n == 0) return;
+  u8 local[kMtu];
+  bool borrowed = false;
+  u8* pkt = AcquirePacket(local, &borrowed);
+  const std::size_t n = EncodeStream(MutBytes(pkt + kHeaderSize, kMaxPayload), f);
+  if (n == 0) {
+    ReleasePacket(borrowed, now);
+    return;
+  }
 
   const Seg seg{sid, len, off};
-  EmitPacket(&seg, 1, len, payload, n, now);
+  EmitPacket(&seg, 1, len, pkt, borrowed, n, now);
 
   if (retransmit) {
     ++stats_.retransmits;
@@ -364,17 +381,26 @@ void Transport::SendData(Time now) {
     flow_blocked_ = false;
   }
 
-  // 当前正在拼装的包
-  u8 payload[kMaxPayload];
+  // 当前正在拼装的包：缓冲在装第一段时才借（借自 io_ 或 local），载荷从 kHeaderSize 开始
+  u8 local[kMtu];
+  u8* pkt = nullptr;
+  bool borrowed = false;
   std::size_t plen = 0;
   Seg segs[kMaxSegsPerPacket];
   u32 nseg = 0;
   u32 batch_bytes = 0;
   bool out_of_data = false;  // 循环是否因 DRR 找不到可发数据而结束
 
+  // 发出当前包。没装任何段时也要把借来的缓冲还掉：io_ 同一时刻只借一块，
+  // 接下来的 SendStreamPacket（重传）或 SendAck 都可能要借 / 要发
   const auto flush = [&]() {
-    if (nseg == 0) return;
-    EmitPacket(segs, nseg, batch_bytes, payload, plen, now);
+    if (pkt == nullptr) return;
+    if (nseg == 0) {
+      ReleasePacket(borrowed, now);
+    } else {
+      EmitPacket(segs, nseg, batch_bytes, pkt, borrowed, plen, now);
+    }
+    pkt = nullptr;
     nseg = 0;
     plen = 0;
     batch_bytes = 0;
@@ -481,7 +507,9 @@ void Transport::SendData(Time now) {
     f.data = st.data.View(off, len, scratch);
     f.fin = false;
 
-    const std::size_t n = EncodeStream(MutBytes(payload + plen, kMaxPayload - plen), f);
+    if (pkt == nullptr) pkt = AcquirePacket(local, &borrowed);
+    const std::size_t n =
+        EncodeStream(MutBytes(pkt + kHeaderSize + plen, kMaxPayload - plen), f);
     if (n == 0) {  // 估算偏小导致放不下：先把当前包发掉，下一轮重来
       flush();
       continue;
@@ -551,6 +579,13 @@ void Transport::OnPacket(Bytes pkt, Time now) {
   }
   if (d.has_max_data && d.max_data > flow_max_) flow_max_ = d.max_data;
   if (d.has_ack) OnAck(d.ack, now);
+}
+
+std::size_t Transport::PollRecv(Time now) {
+  const RxSink sink{this, [](void* ctx, Bytes pkt, Time at) {
+                      static_cast<Transport*>(ctx)->OnPacket(pkt, at);
+                    }};
+  return io_.RecvEach(sink, now);
 }
 
 void Transport::RecordRecv(u64 pn) {

@@ -48,6 +48,10 @@ enum class UdpCsum : u8 {
 
 // 编码一帧。返回写入的总长度；out 放不下、或载荷超出 IPv4 / UDP 长度上限时返回 0。
 std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, UdpCsum csum, MutBytes out);
+// 载荷已经在 out[kHeaderLen, kHeaderLen + payload_len) 里，只补 Eth / IPv4 / UDP 头
+// （零拷贝发送：载荷直接写在 mbuf 里，不再挪动）。返回值同 Encode。
+std::size_t EncodeInPlace(const Addr& a, std::size_t payload_len, u16 ip_id, UdpCsum csum,
+                          MutBytes out);
 
 enum class Verdict : u8 {
   kOk,

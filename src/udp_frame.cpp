@@ -65,7 +65,15 @@ u64 PseudoHeaderSum(u32 src_ip, u32 dst_ip, u16 udp_len) {
 u16 InetChecksum(Bytes data) { return Finish(SumNative(data.data(), data.size(), 0)); }
 
 std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, UdpCsum csum, MutBytes out) {
-  const std::size_t udp_len = kUdpLen + payload.size();
+  const std::size_t total = kHeaderLen + payload.size();
+  if (payload.size() > 0xFFFF || out.size() < total) return 0;
+  if (!payload.empty()) std::memcpy(out.data() + kHeaderLen, payload.data(), payload.size());
+  return EncodeInPlace(a, payload.size(), ip_id, csum, out);
+}
+
+std::size_t EncodeInPlace(const Addr& a, std::size_t payload_len, u16 ip_id, UdpCsum csum,
+                          MutBytes out) {
+  const std::size_t udp_len = kUdpLen + payload_len;
   const std::size_t ip_len = kIpv4Len + udp_len;
   if (ip_len > 0xFFFF) return 0;
   const std::size_t total = kEthLen + ip_len;
@@ -96,7 +104,6 @@ std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, UdpCsum csum, MutByt
   WriteBE16(udp + 2, a.dst_port);
   WriteBE16(udp + 4, u16(udp_len));
   WriteBE16(udp + 6, 0);
-  if (!payload.empty()) std::memcpy(udp + kUdpLen, payload.data(), payload.size());
 
   if (csum == UdpCsum::kFull) {
     u64 acc = PseudoHeaderSum(a.src_ip, a.dst_ip, u16(udp_len));

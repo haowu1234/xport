@@ -314,3 +314,18 @@ TEST(FramePseudoHeaderChecksumCompletesToFull) {
     CHECK(std::memcmp(partial.data() + udp_off + 8, full.data() + udp_off + 8, len) == 0);
   }
 }
+
+TEST(FrameEncodeInPlaceMatchesEncode) {
+  // 零拷贝发送：载荷先写在帧里，再补头。结果必须与先有载荷再整体编码逐字节相同
+  const Addr a = TestAddr();
+  for (UdpCsum mode : {UdpCsum::kNone, UdpCsum::kFull, UdpCsum::kPseudoHeader}) {
+    for (std::size_t len : {std::size_t(0), std::size_t(7), kMtu}) {
+      const std::vector<u8> payload = Pattern(len, u32(len) + 9);
+      std::vector<u8> copy(kHeaderLen + len), inplace(kHeaderLen + len, 0xEE);
+      CHECK_EQ(Encode(a, Bytes(payload), 3, mode, MutBytes(copy)), kHeaderLen + len);
+      if (len) std::memcpy(inplace.data() + kHeaderLen, payload.data(), len);
+      CHECK_EQ(EncodeInPlace(a, len, 3, mode, MutBytes(inplace)), kHeaderLen + len);
+      CHECK(copy == inplace);
+    }
+  }
+}

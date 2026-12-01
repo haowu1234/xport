@@ -77,6 +77,10 @@ class Transport {
   void Tick(Time now);
   // 收到一个完整 UDP 包
   void OnPacket(Bytes pkt, Time now);
+  // 从构造时绑定的 IoEndpoint 收一批报文并逐个 OnPacket，返回条数。走 RecvEach：
+  // 后端支持时报文直接从它的内部缓冲解析，不经过 Batch 那次拷贝。
+  // 与"自己 Recv 再逐个 OnPacket"完全等价，只是少一次拷贝。
+  std::size_t PollRecv(Time now);
 
   // 下一次**必须**调用 Tick 的时刻（绝对时间，与传给 Tick 的 now 同一时基）。
   //   * 返回值 <= now：现在就有事可做，立刻 Tick；
@@ -271,7 +275,12 @@ class Transport {
   void SendProbe(Time now);
   void RefillPacer(Time now);
   // 把已编码的 payload 封装成一个包发出去，并登记在途记录
-  void EmitPacket(const Seg* segs, u32 nseg, u32 bytes, const u8* payload, std::size_t plen,
+  // 出站报文缓冲：优先借 io_ 的（零拷贝，直接写进 mbuf / 批量发送缓冲），借不到就用 local。
+  // 载荷从 pkt + kHeaderSize 开始写，头部最后由 EmitPacket 补在前面。
+  u8* AcquirePacket(u8* local, bool* borrowed);
+  void ReleasePacket(bool borrowed, Time now);  // 借了但最终没装东西：归还
+  // pkt 里 [kHeaderSize, kHeaderSize + plen) 已经是编好的帧；补头部并发出
+  void EmitPacket(const Seg* segs, u32 nseg, u32 bytes, u8* pkt, bool borrowed, std::size_t plen,
                   Time now);
   void SendStreamPacket(u32 sid, u64 off, u32 len, Time now, bool retransmit);
   void OnAck(const AckFrame& a, Time now);
