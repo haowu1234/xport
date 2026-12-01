@@ -20,8 +20,12 @@ bool CopaCc::IsCwndLimited(u64 inflight) const {
 
 u64 CopaCc::PacingRateBps(u64 srtt_us) const {
   // 有常驻 RTT 估计就用它，否则退回调用方给的平滑 RTT。两倍增益是论文 §2.1 的要求。
+  // 下限只为防除零，取 1 µs（时钟粒度）。曾经是 100 µs：RTT 低于它时速率被压在
+  // 2·cwnd / 100 µs，在途不到窗口一半，慢启动的"用了一半以上"判据（IsCwndLimited）
+  // 永远不成立，窗口不翻倍、速率又跟着窗口不涨——10 µs RTT 上 cwnd 停在 26.7 KB、
+  // 一直在慢启动里、d_q 恒为 0。与 CubicCc::PacingRateBps 同一个问题。
   const double rtt_s = std::max(
-      double(has_standing_ ? standing_rtt_us_ : srtt_us) / 1e6, 1e-4);
+      double(has_standing_ ? standing_rtt_us_ : srtt_us) / 1e6, 1e-6);
   return u64(2.0 * cwnd_ / rtt_s);
 }
 
