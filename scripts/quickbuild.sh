@@ -34,7 +34,7 @@ esac
 FLAGS="-std=c++20 -O2 -Iinclude"
 
 # shellcheck disable=SC2086
-$CXX $FLAGS $SRC tests/test_main.cpp tests/test_wire.cpp tests/test_cc.cpp tests/test_copa.cpp tests/test_transport.cpp tests/test_batch_io.cpp tests/test_rate_sample.cpp tests/test_bbr.cpp tests/test_bbr3.cpp tests/test_wakeup.cpp tests/test_poller.cpp tests/test_udp_frame.cpp tests/test_zero_copy.cpp -o build/xport_tests $EXTRA
+$CXX $FLAGS $SRC tests/test_main.cpp tests/test_wire.cpp tests/test_cc.cpp tests/test_copa.cpp tests/test_transport.cpp tests/test_batch_io.cpp tests/test_rate_sample.cpp tests/test_bbr.cpp tests/test_bbr3.cpp tests/test_wakeup.cpp tests/test_poller.cpp tests/test_udp_frame.cpp tests/test_zero_copy.cpp tests/test_mtu.cpp -o build/xport_tests $EXTRA
 # shellcheck disable=SC2086
 $CXX $FLAGS $SRC apps/xport_demo.cpp -o build/xport_demo $EXTRA
 # shellcheck disable=SC2086

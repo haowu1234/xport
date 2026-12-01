@@ -19,9 +19,15 @@ using MutBytes = std::span<u8>;
 using Time = std::uint64_t;
 constexpr Time kNever = ~Time{0};
 
+// xport 报文长度（即 UDP 载荷）。kMtu 是默认值：1400 + IPv4 20 + UDP 8 落在 1500 的以太网 MTU 里，
+// 还留了余量给隧道 / VLAN。每条连接可以用 TransportConfig::mtu 改，范围 [kMinMtu, kMaxMtu]。
 constexpr std::size_t kMtu = 1400;
+// 巨帧：IP MTU 9000 减去 IPv4 20 + UDP 8。栈上的报文缓冲按它分配。
+constexpr std::size_t kMaxMtu = 8972;
+// 下限要装得下最大的 ACK 包：16 段区间的 ACK 帧约 262 字节 + MAX_DATA + 20 字节头部
+constexpr std::size_t kMinMtu = 512;
 constexpr std::size_t kHeaderSize = 20;
-constexpr std::size_t kMaxPayload = kMtu - kHeaderSize;
+constexpr std::size_t kMaxPayload = kMtu - kHeaderSize;  // 默认 MTU 下的载荷上限
 
 // 32 位短连接 ID。面向数据中心内网，不做 QUIC 那种 8~20 字节可变长。
 constexpr u32 kDefaultCid = 0x58504F52;  // "XPOR"

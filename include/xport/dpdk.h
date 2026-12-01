@@ -70,6 +70,10 @@ struct DpdkConfig {
   // af_xdp、memif、af_packet、null、ring 没有）。默认关：开了以后由调用方决定何时睡，
   // 见 DpdkEndpoint::ArmRxWakeup。
   bool rx_interrupt = false;
+  // 报文长度上限（UDP 载荷），与 TransportConfig::mtu 一致，范围 [kMinMtu, kMaxMtu]。
+  // 决定 mbuf 数据区大小（巨帧时每个约 9.2 KB）和端口 MTU（报文 + IPv4 20 + UDP 8，
+  // 超过 1500 时才去设）。设备的 max_mtu 装不下时 Open 失败。
+  std::size_t mtu = kMtu;
 };
 
 class DpdkEndpoint final : public IoEndpoint {
@@ -149,6 +153,7 @@ class DpdkEndpoint final : public IoEndpoint {
   bool tx_csum_offload_ = false;
   bool rx_csum_offload_ = false;
   std::size_t burst_ = 32;
+  std::size_t mtu_ = kMtu;
   u16 ip_id_ = 0;
 
   std::vector<rte_mbuf*> txq_;  // 待发队列，容量 = burst_

@@ -16,7 +16,6 @@ std::unique_ptr<Bbr3Cc> MakeBbr3(const CcConfig& cc) {
 }
 
 // 一个满帧留给 STREAM 帧头的余量（type + sid + offset + len + fin 的最大编码长度）
-constexpr std::size_t kMaxStreamPayload = kMaxPayload - 32;
 // 聚合时保守估计的帧头开销，用来决定"这个包还能不能再塞一段"
 constexpr std::size_t kFrameOverhead = 24;
 
@@ -25,13 +24,13 @@ constexpr std::size_t kFrameOverhead = 24;
 Transport::Transport(SimLink& link, u32 self, u32 peer, const TransportConfig& cfg)
     : owned_io_(std::make_unique<SimEndpoint>(link, self, peer)),
       io_(*owned_io_),
-      cfg_(cfg),
-      cc_(cfg.cc),
-      bbr_(cfg.cc.algo == CcAlgo::kBbr ? std::make_unique<BbrCc>(cfg.cc) : nullptr),
+      cfg_(NormalizeConfig(cfg)),
+      cc_(cfg_.cc),
+      bbr_(cfg_.cc.algo == CcAlgo::kBbr ? std::make_unique<BbrCc>(cfg_.cc) : nullptr),
       use_bbr_(bbr_ != nullptr),
-      bbr3_(MakeBbr3(cfg.cc)),
+      bbr3_(MakeBbr3(cfg_.cc)),
       use_bbr3_(bbr3_ != nullptr),
-      copa_(cfg.cc.algo == CcAlgo::kCopa ? std::make_unique<CopaCc>(cfg.cc) : nullptr),
+      copa_(cfg_.cc.algo == CcAlgo::kCopa ? std::make_unique<CopaCc>(cfg_.cc) : nullptr),
       use_copa_(copa_ != nullptr),
       flow_max_(cfg.initial_max_data) {
   InitBuffers();
@@ -40,16 +39,38 @@ Transport::Transport(SimLink& link, u32 self, u32 peer, const TransportConfig& c
 Transport::Transport(IoEndpoint& io, const TransportConfig& cfg)
     : owned_io_(nullptr),
       io_(io),
-      cfg_(cfg),
-      cc_(cfg.cc),
-      bbr_(cfg.cc.algo == CcAlgo::kBbr ? std::make_unique<BbrCc>(cfg.cc) : nullptr),
+      cfg_(NormalizeConfig(cfg)),
+      cc_(cfg_.cc),
+      bbr_(cfg_.cc.algo == CcAlgo::kBbr ? std::make_unique<BbrCc>(cfg_.cc) : nullptr),
       use_bbr_(bbr_ != nullptr),
-      bbr3_(MakeBbr3(cfg.cc)),
+      bbr3_(MakeBbr3(cfg_.cc)),
       use_bbr3_(bbr3_ != nullptr),
-      copa_(cfg.cc.algo == CcAlgo::kCopa ? std::make_unique<CopaCc>(cfg.cc) : nullptr),
+      copa_(cfg_.cc.algo == CcAlgo::kCopa ? std::make_unique<CopaCc>(cfg_.cc) : nullptr),
       use_copa_(copa_ != nullptr),
       flow_max_(cfg.initial_max_data) {
   InitBuffers();
+}
+
+TransportConfig Transport::NormalizeConfig(const TransportConfig& in) {
+  TransportConfig c = in;
+  c.mtu = u32(std::clamp<std::size_t>(c.mtu, kMinMtu, kMaxMtu));
+  if (c.mtu == kMtu) return c;  // 默认 MTU：一字不改，行为与以前逐位相同
+
+  // 只换算"还是默认值"的参数：调用方显式改过的（比如 cpubench 把 initial_cwnd 设成 1 GB）
+  // 原样保留。默认值都是"1368 的整数倍"，1368 = 默认 MTU 1400 − 32。
+  const CcConfig d;
+  const TransportConfig dt;
+  const u64 mss = u64(c.mtu) - 32;
+  if (c.cc.mss == d.mss) c.cc.mss = mss;
+  // RFC 9002 §7.2：初始窗口 = min(10 × MSS, max(2 × MSS, 14720))。默认 MTU 下正好是 10 × 1368；
+  // 巨帧下 10 个包 = 90 KB，按 RFC 收到约 18 KB（2 个包）
+  if (c.cc.initial_cwnd == d.initial_cwnd) {
+    c.cc.initial_cwnd = std::min<u64>(10 * c.cc.mss, std::max<u64>(2 * c.cc.mss, 14720));
+  }
+  if (c.cc.min_cwnd == d.min_cwnd) c.cc.min_cwnd = 2 * c.cc.mss;
+  if (c.cc.hystart_min_cwnd == d.hystart_min_cwnd) c.cc.hystart_min_cwnd = 16 * c.cc.mss;
+  if (c.drr_quantum == dt.drr_quantum) c.drr_quantum = 4 * c.cc.mss;
+  return c;
 }
 
 void Transport::InitBuffers() {
@@ -287,8 +308,8 @@ void Transport::SendProbe(Time now) {
 }
 
 u8* Transport::AcquirePacket(u8* local, bool* borrowed) {
-  const MutBytes b = io_.AcquireTx(kMtu);
-  *borrowed = b.size() >= kMtu;
+  const MutBytes b = io_.AcquireTx(cfg_.mtu);
+  *borrowed = b.size() >= cfg_.mtu;
   if (*borrowed) return b.data();
   if (!b.empty()) io_.CommitTx(0, 0);  // 借到的比要的小：还回去，不用
   return local;
@@ -341,17 +362,17 @@ void Transport::SendStreamPacket(u32 sid, u64 off, u32 len, Time now, bool retra
   OutStream& st = out_[sid];
   if (off + len > st.data.end() || off < st.data.base()) return;
 
-  u8 scratch[kMaxStreamPayload];
+  u8 scratch[kMaxMtu];
   StreamFrame f;
   f.sid = sid;
   f.offset = off;
   f.data = st.data.View(off, len, scratch);
   f.fin = false;
 
-  u8 local[kMtu];
+  u8 local[kMaxMtu];  // 按上限分配：本连接的 mtu 运行时才知道
   bool borrowed = false;
   u8* pkt = AcquirePacket(local, &borrowed);
-  const std::size_t n = EncodeStream(MutBytes(pkt + kHeaderSize, kMaxPayload), f);
+  const std::size_t n = EncodeStream(MutBytes(pkt + kHeaderSize, MaxPayload()), f);
   if (n == 0) {
     ReleasePacket(borrowed, now);
     return;
@@ -391,7 +412,7 @@ void Transport::SendData(Time now) {
   const u64 cwnd = Cwnd();
 
   // 流控状态只在"额度确实不足"时置位，避免把 cwnd 阻塞误判成流控阻塞
-  if (sent_high_water_ + kMaxStreamPayload > flow_max_) {
+  if (sent_high_water_ + MaxStreamPayload() > flow_max_) {
     if (!flow_blocked_) {
       flow_blocked_ = true;
       flow_blocked_since_ = now;
@@ -402,7 +423,7 @@ void Transport::SendData(Time now) {
   }
 
   // 当前正在拼装的包：缓冲在装第一段时才借（借自 io_ 或 local），载荷从 kHeaderSize 开始
-  u8 local[kMtu];
+  u8 local[kMaxMtu];  // 按上限分配：本连接的 mtu 运行时才知道
   u8* pkt = nullptr;
   bool borrowed = false;
   std::size_t plen = 0;
@@ -429,7 +450,7 @@ void Transport::SendData(Time now) {
   for (int guard = 0; guard < 8192; ++guard) {
     // 拥塞窗口：留一个满包的余量
     // PTO 探测包不受 cwnd 约束（RFC 9002 §7.5）：窗口满了也必须发出去
-    if (inflight_ + batch_bytes + kMaxStreamPayload > cwnd && probe_budget_ == 0) break;
+    if (inflight_ + batch_bytes + MaxStreamPayload() > cwnd && probe_budget_ == 0) break;
     if (!HasSentRoom()) break;  // 在途包表扩到上限仍不够：必须先等 ACK
 
     // 1) 重传优先：恢复期若被新数据挤占窗口，丢包会长时间补不上
@@ -455,10 +476,10 @@ void Transport::SendData(Time now) {
     // 2) 包空间不够再塞一段就先发出去（关了聚合则每段一包）
     if (!cfg_.coalesce) {
       flush();
-    } else if (kMaxPayload - plen < kFrameOverhead + 64) {
+    } else if (MaxPayload() - plen < kFrameOverhead + 64) {
       flush();
     }
-    std::size_t room = kMaxPayload - plen;
+    std::size_t room = MaxPayload() - plen;
 
     // 3) DRR：按 deficit 轮转。每个流一次最多发 quantum 字节，
     //    小流不会被大流饿死（轮询是按字节记账，不是按包数）。
@@ -473,7 +494,7 @@ void Transport::SendData(Time now) {
       if (st.next_off >= st.data.end()) continue;
 
       const u64 remain = st.data.end() - st.next_off;
-      const std::size_t cap = std::min<std::size_t>(kMaxStreamPayload, room - kFrameOverhead);
+      const std::size_t cap = std::min<std::size_t>(MaxStreamPayload(), room - kFrameOverhead);
       const u32 n = u32(std::min<u64>(u64(cap), remain));
       if (n == 0) continue;
 
@@ -520,7 +541,7 @@ void Transport::SendData(Time now) {
 
     // 4) 编进当前包。装得下就继续拼下一段，装不下就下一轮 flush。
     OutStream& st = out_[sid];
-    u8 scratch[kMaxStreamPayload];  // 段跨 64 KB 块边界时才用到
+    u8 scratch[kMaxMtu];  // 段跨 64 KB 块边界时才用到
     StreamFrame f;
     f.sid = sid;
     f.offset = off;
@@ -529,7 +550,7 @@ void Transport::SendData(Time now) {
 
     if (pkt == nullptr) pkt = AcquirePacket(local, &borrowed);
     const std::size_t n =
-        EncodeStream(MutBytes(pkt + kHeaderSize + plen, kMaxPayload - plen), f);
+        EncodeStream(MutBytes(pkt + kHeaderSize + plen, MaxPayload() - plen), f);
     if (n == 0) {  // 估算偏小导致放不下：先把当前包发掉，下一轮重来
       flush();
       continue;
@@ -551,8 +572,8 @@ void Transport::SendData(Time now) {
   // app-limited 标签——BBR 看到这个标签会拒绝用它们的样本来抬高 max_bw。
   // 直接复用 DRR 找不到数据时的那次判断，而不是循环后再调 HasUnsentData() 扫一遍
   // 流表：后者每个 Tick 都是 O(流数)。流因流控被跳过时 flow_blocked_ 必然已置位
-  // （单段长度不超过 kMaxStreamPayload），所以这里排除它就够了。
-  if (out_of_data && !flow_blocked_ && inflight_ + kMaxStreamPayload <= cwnd) {
+  // （单段长度不超过 MaxStreamPayload()），所以这里排除它就够了。
+  if (out_of_data && !flow_blocked_ && inflight_ + MaxStreamPayload() <= cwnd) {
     sampler_.OnAppLimited(inflight_);
   }
   // ProbeRTT 主动把在途压到 4 包，这期间的低速样本同样不代表网络变慢（Linux 进入
@@ -852,7 +873,7 @@ void Transport::OnAck(const AckFrame& a, Time now) {
   ba.newest_acked_sent_t = newest_sent_t;
   ba.rs = last_rate_sample_;
   // 窗口是否被用满：按 BBR 自己的 cwnd 判（上面的 cwnd_limited 是按 CUBIC 的窗口算的）
-  ba.cwnd_limited = prior_inflight + kMaxStreamPayload >= Cwnd();
+  ba.cwnd_limited = prior_inflight + MaxStreamPayload() >= Cwnd();
   if (use_bbr3_) {
     bbr3_->OnAck(ba);
   } else {
@@ -1055,7 +1076,7 @@ bool Transport::SentRoomAvailable() const {
 
 Time Transport::SendReadyAt() const {
   // 与 SendData 循环第一轮的放行条件逐条对应（第一轮 batch_bytes = 0、包是空的）
-  if (inflight_ + kMaxStreamPayload > Cwnd() && probe_budget_ == 0) return kNever;
+  if (inflight_ + MaxStreamPayload() > Cwnd() && probe_budget_ == 0) return kNever;
   if (!SentRoomAvailable()) return kNever;
 
   // 下一段要花多少令牌：重传优先；否则就是 DRR 从 rr_ 起找到的第一个能发的流。
@@ -1065,7 +1086,8 @@ Time Transport::SendReadyAt() const {
   if (!retransmit_.empty()) {
     need = std::get<2>(retransmit_.front());
   } else {
-    const std::size_t cap = std::min<std::size_t>(kMaxStreamPayload, kMaxPayload - kFrameOverhead);
+    const std::size_t cap =
+        std::min<std::size_t>(MaxStreamPayload(), MaxPayload() - kFrameOverhead);
     for (std::size_t i = 0; i < order_.size(); ++i) {
       const OutStream& st = out_[order_[(rr_ + i) % order_.size()]];
       if (st.next_off >= st.data.end()) continue;
