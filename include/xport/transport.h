@@ -171,7 +171,7 @@ class Transport {
   // 1 Gbps × 100 ms 的 BDP（12.5 MB）就装不下。现在按需翻倍，上限见 max_inflight_packets。
   static constexpr std::size_t kSentRingInit = 8192;
   // 接收包号位图容量（位）。同时决定 ACK 能描述多长的历史。
-  static constexpr std::size_t kRecvBits = 16384;
+  static constexpr std::size_t kRecvBits = 16384;  // 必须是 2 的幂：环形寻址靠位与取模
   static constexpr std::size_t kRecvWords = kRecvBits / 64;
 
   struct Seg {
@@ -278,12 +278,31 @@ class Transport {
   // 返回 false 表示这段数据没有被登记（区间表满或越过接收窗口），包不能 ACK
   bool OnStream(const StreamFrame& f);
   void RecordRecv(u64 pn);
-  void SlideRecvWindow(u64 shift);
-  bool RecvBit(std::size_t idx) const {
-    return (recv_bits_[idx >> 6] >> (idx & 63)) & 1ull;
+  // 接收位图按包号取模寻址（环形）：包号 pn 落在第 (pn / 64) % kRecvWords 个字的第 pn % 64 位。
+  // 窗口前移时只清掉滑出窗口的那几位，不再整体搬移——满窗口时每个包号都要滑一位，
+  // 搬移 256 个字曾占 DPDK 后端传输循环约 9% 的 CPU。
+  // 不变量：窗口 [recv_base_, recv_base_ + kRecvBits) 之外的包号不会有置位的槽。
+  void ClearRecvRange(u64 from_pn, u64 to_pn);  // 清 [from_pn, to_pn)
+  u64& RecvWord(u64 pn) { return recv_bits_[(pn >> 6) & (kRecvWords - 1)]; }
+  u64 RecvWord(u64 pn) const { return recv_bits_[(pn >> 6) & (kRecvWords - 1)]; }
+  // 同时维护窗口内置位数 recv_set_：它等于 recv_hi_ - recv_base_ + 1 时窗口是一整段连续 1
+  // （不丢包的稳态），SendAck 直接出一段区间，不用扫位图。
+  void MarkRecv(u64 pn) {
+    u64& w = RecvWord(pn);
+    const u64 b = 1ull << (pn & 63);
+    if ((w & b) == 0) {  // 重复包不重复计数
+      w |= b;
+      ++recv_set_;
+    }
   }
-  void MarkRecv(std::size_t idx) { recv_bits_[idx >> 6] |= 1ull << (idx & 63); }
-  void ClearRecv(std::size_t idx) { recv_bits_[idx >> 6] &= ~(1ull << (idx & 63)); }
+  void ClearRecv(u64 pn) {
+    u64& w = RecvWord(pn);
+    const u64 b = 1ull << (pn & 63);
+    if (w & b) {
+      w &= ~b;
+      --recv_set_;
+    }
+  }
   // 返回本次判丢的字节数（BBR 的包守恒和换相判据要用）
   u64 DetectLoss(Time now);
   // 拥塞控制分派。没用虚函数：两个分支都是内联小函数，分支预测稳定命中，
@@ -332,10 +351,11 @@ class Transport {
   bool has_largest_acked_ = false;
   u64 inflight_ = 0;
 
-  // 收到的包号：滑动位图。基准 recv_base_ 之下的包号视为过老（靠重传兜底）
+  // 收到的包号：环形位图（见 MarkRecv）。基准 recv_base_ 之下的包号视为过老（靠重传兜底）
   std::vector<u64> recv_bits_;
   u64 recv_base_ = 0;
   u64 recv_hi_ = 0;
+  u64 recv_set_ = 0;  // 窗口内置位的个数，见 MarkRecv
   bool has_recv_ = false;
   bool ack_pending_ = false;
   Time ack_due_ = 0;

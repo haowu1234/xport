@@ -743,3 +743,33 @@ TEST(MicrosecondRttRecoversFromRandomLossAtRenoSpeed) {
   std::printf("    goodput %.2f Gbps, %llu us\n", gbps, (unsigned long long)now);
   CHECK(gbps > 8.5);
 }
+
+TEST(AckRangesUnalignedBase) {
+  // 环形位图里 64 位字按包号对齐。recv_base_ 不在字边界上时，它所在的字里低于它的那些位
+  // 属于窗口顶端的包号（满窗口时都是 1）——扫描到这个字必须把它们屏蔽掉，否则最后一段会
+  // 越过下界。之前的用例下界恰好都是 64 的倍数，测不到这里。
+  for (std::size_t extra : {std::size_t(1), std::size_t(10), std::size_t(63), std::size_t(64),
+                            std::size_t(65), std::size_t(100), std::size_t(127)}) {
+    const std::size_t n = 40'000 + extra;
+    const std::size_t hi = n - 1;
+    const std::size_t base = hi - 16383;
+    CheckAckRanges(std::vector<bool>(n, true));  // 整窗口一段，下界必须正好是 base
+
+    std::vector<bool> got(n, true);
+    got[base] = false;      // 下界本身是洞
+    got[base + 2] = false;  // 下界上方紧挨着的洞
+    got[hi - 1] = false;    // 窗口顶端（与下界同一个物理字的那一圈）
+    CheckAckRanges(got);
+
+    // 下界以上全收到、下界所在字里低于它的槽（= 窗口顶端的包号）有一个洞：
+    // 不屏蔽的话，连续 1 的起点会被定到这个洞的上一位，越过下界
+    std::vector<bool> wrap(n, true);
+    wrap[hi - 2] = false;  // 槽号 = (base - 3) mod 16384，与下界同字（base % 64 ≥ 3 时）
+    CheckAckRanges(wrap);
+
+    std::vector<bool> top(n, true);
+    for (std::size_t i = 0; i < 64; ++i) top[base - 64 + i] = (i % 3 != 0);  // 下界以下的旧包
+    top[base + 63] = false;
+    CheckAckRanges(top);
+  }
+}
