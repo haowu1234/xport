@@ -37,9 +37,21 @@ struct Addr {
   u16 dst_port = 0;
 };
 
+// UDP 校验和字段怎么填。
+enum class UdpCsum : u8 {
+  kNone,          // 填 0：IPv4 允许，语义是"发送方没算"
+  kFull,          // 软件算出完整校验和
+  // 只填伪头部的部分和（折叠、不取反），由网卡或 virtio 对端补全。这是 DPDK 校验和 offload
+  // 的约定（与 rte_ipv4_phdr_cksum 的结果一致），也是 virtio NEEDS_CSUM 的约定。
+  kPseudoHeader,
+};
+
 // 编码一帧。返回写入的总长度；out 放不下、或载荷超出 IPv4 / UDP 长度上限时返回 0。
-// udp_checksum=false 时 UDP 校验和填 0——IPv4 允许，语义是"发送方没算"。
-std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, bool udp_checksum, MutBytes out);
+std::size_t Encode(const Addr& a, Bytes payload, u16 ip_id, UdpCsum csum, MutBytes out);
+// 载荷已经在 out[kHeaderLen, kHeaderLen + payload_len) 里，只补 Eth / IPv4 / UDP 头
+// （零拷贝发送：载荷直接写在 mbuf 里，不再挪动）。返回值同 Encode。
+std::size_t EncodeInPlace(const Addr& a, std::size_t payload_len, u16 ip_id, UdpCsum csum,
+                          MutBytes out);
 
 enum class Verdict : u8 {
   kOk,

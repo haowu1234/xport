@@ -16,6 +16,13 @@
 
 namespace xport {
 
+// 零拷贝接收的回调。pkt 指向后端内部缓冲（DPDK 的 mbuf、批量收包的落地缓冲），只在回调
+// 期间有效——要留着就自己拷。用函数指针而不是 std::function：每包一次调用，不能有分配。
+struct RxSink {
+  void* ctx = nullptr;
+  void (*fn)(void* ctx, Bytes pkt, Time at) = nullptr;
+};
+
 struct Datagram {
   std::vector<u8> data;
   Time at = 0;  // 到达时刻（微秒，单调时钟）；批量收包时同一批可共享同一时刻
@@ -41,9 +48,28 @@ class IoEndpoint {
   // 把排队的报文发出去。没有队列的后端是空操作。
   virtual bool FlushSend(Time /*now*/) { return true; }
 
+  // 零拷贝发送：借一块至少 max_len 字节的可写缓冲，调用方把整个报文直接写进去，
+  // 再 CommitTx(len) 发出（等价于对这份报文调 SendQueued；len = 0 表示放弃、归还缓冲）。
+  // 返回空 span 表示借不到（不支持、池耗尽、队列满），调用方自己准备缓冲走 SendQueued。
+  // 同一时刻最多借出一块：CommitTx 之前不能再 AcquireTx，也不能调 Send* / FlushSend。
+  // 默认实现返回空——不支持零拷贝的后端（仿真器）什么都不用改。
+  virtual MutBytes AcquireTx(std::size_t /*max_len*/) { return {}; }
+  virtual bool CommitTx(std::size_t /*len*/, Time /*now*/) { return false; }
+
   // 收取一批已到达的报文，返回条数；无数据时返回 0（**非阻塞**）。
   // out 会被复用：调用方通常预分配好容量，实现只覆盖 data 的内容。
   virtual std::size_t Recv(Batch* out, Time now) = 0;
+
+  // 零拷贝接收：收一批报文，逐个交给 sink，返回条数（语义同 Recv：非阻塞，0 = 暂无数据）。
+  // 默认实现走 Recv，多一次拷贝；能借出内部缓冲的后端（DPDK、批量 UDP）覆盖它省掉这次拷贝。
+  // Transport::PollRecv 用的就是它。
+  virtual std::size_t RecvEach(RxSink sink, Time now) {
+    const std::size_t n = Recv(&rx_scratch_, now);
+    for (std::size_t i = 0; i < n; ++i) {
+      sink.fn(sink.ctx, Bytes(rx_scratch_[i].data), rx_scratch_[i].at);
+    }
+    return n;
+  }
 
   // 单调时钟（微秒）。仿真后端返回虚拟时间，真实后端返回硬件时钟。
   virtual Time Now() = 0;
@@ -68,6 +94,7 @@ class IoEndpoint {
   }
 
  protected:
+  Batch rx_scratch_;  // RecvEach 默认实现的落地缓冲（复用，稳态不分配）
   u64 sent_ = 0;
   u64 recv_ = 0;
   u64 send_fail_ = 0;     // 本地发送失败（缓冲满/无路由），等价于链路丢包

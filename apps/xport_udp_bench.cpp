@@ -196,6 +196,7 @@ struct RunOpts {
   // true = 没事可做时按 Transport::NextWakeup() 睡进 epoll/kqueue，截止时刻不到 spin_us 时自旋
   bool sleep = false;
   u32 spin_us = 50;
+  bool copy_rx = false;  // true = 走 Recv 拷进 Batch 的旧路径（A/B 对照零拷贝接收）
 };
 
 struct Result {
@@ -352,11 +353,17 @@ Result RunXport(const RunOpts& o) {
     tx.Tick(now);
     rx.Tick(now);
 
-    const std::size_t n1 = tx_sock->Recv(&ba, now);
-    for (std::size_t i = 0; i < n1; ++i) tx.OnPacket(Bytes(ba[i].data), now);
-    const std::size_t n2 = rx_sock->Recv(&bb, now);
-    for (std::size_t i = 0; i < n2; ++i) rx.OnPacket(Bytes(bb[i].data), now);
-    got += n1 + n2;
+    if (o.copy_rx) {
+      const std::size_t n1 = tx_sock->Recv(&ba, now);
+      for (std::size_t i = 0; i < n1; ++i) tx.OnPacket(Bytes(ba[i].data), now);
+      const std::size_t n2 = rx_sock->Recv(&bb, now);
+      for (std::size_t i = 0; i < n2; ++i) rx.OnPacket(Bytes(bb[i].data), now);
+      got += n1 + n2;
+    } else {
+      // 零拷贝：报文直接从批量落地缓冲解析，不再拷进 Batch
+      got += tx.PollRecv(now);
+      got += rx.PollRecv(now);
+    }
 
     // 消费式接收：不消费，流控窗口就不前进，传输会停在中途
     for (int k = 0; k < o.streams; ++k) {
@@ -635,6 +642,7 @@ int main(int argc, char** argv) {
       else { std::printf("未知等待方式: %s（spin|sleep）\n", w.c_str()); return 2; }
     }
     else if (a == "--spin-us" && i + 1 < argc) base.spin_us = u32(std::atoi(argv[++i]));
+    else if (a == "--copy-rx") base.copy_rx = true;
     else if (a == "--cc" && i + 1 < argc) {
       const std::string n = argv[++i];
       bool found = false;
@@ -662,6 +670,7 @@ int main(int argc, char** argv) {
           "  --wait MODE      spin = 忙轮询（默认）；sleep = 空闲时按 NextWakeup 睡进\n"
           "                   epoll/kqueue，用来看空闲 CPU 占用\n"
           "  --spin-us US     sleep 模式下截止时刻不到这么近就自旋不睡，默认 50\n"
+          "  --copy-rx        收包先拷进 Batch 再交给协议（旧路径，A/B 对照零拷贝接收）\n"
           "  --limit S        单次超时（秒），默认 60\n"
           "  --trace FILE     导出 cwnd/RTT 轨迹 CSV\n"
           "  --csv FILE       导出结果 CSV\n");

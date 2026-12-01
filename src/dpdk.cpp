@@ -70,6 +70,7 @@ void DpdkCleanup() {
 }
 
 DpdkEndpoint::~DpdkEndpoint() {
+  if (pending_tx_) rte_pktmbuf_free(pending_tx_);
   if (qcount_ > 0) rte_pktmbuf_free_bulk(txq_.data(), unsigned(qcount_));
   if (started_) rte_eth_dev_stop(port_);
   if (configured_) rte_eth_dev_close(port_);
@@ -88,6 +89,7 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
   auto self = std::unique_ptr<DpdkEndpoint>(new DpdkEndpoint());
   self->burst_ = cfg.burst;
   self->udp_checksum_ = cfg.udp_checksum;
+  self->zero_copy_tx_ = cfg.zero_copy_tx;
 
   if (!frame::ParseIpv4(cfg.local_ip.c_str(), &self->addr_.src_ip)) {
     return fail("local_ip 非法: " + cfg.local_ip);
@@ -106,10 +108,25 @@ std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::str
   }
   self->port_ = port;
 
-  // 全零配置：不开任何 offload、不开 RSS。原型先跑通最朴素的路径，offload 逐个加、逐个测
+  rte_eth_dev_info info;
+  int rc = rte_eth_dev_info_get(port, &info);
+  if (rc != 0) return fail("读设备信息失败: " + RteErr(rc));
+
+  // 不开 RSS（单队列）。只按设备能力开 UDP 校验和 offload；IPv4 头校验和只有 20 字节，
+  // 软件算几纳秒，vhost / virtio 也都不提供，不值得多一条分支。
   rte_eth_conf conf;
   std::memset(&conf, 0, sizeof conf);
-  int rc = rte_eth_dev_configure(port, 1, 1, &conf);
+  if (cfg.udp_checksum && cfg.checksum_offload) {
+    if (info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) {
+      conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_UDP_CKSUM;
+      self->tx_csum_offload_ = true;
+    }
+    if (info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_UDP_CKSUM) {
+      conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_UDP_CKSUM;
+      self->rx_csum_offload_ = true;
+    }
+  }
+  rc = rte_eth_dev_configure(port, 1, 1, &conf);
   if (rc != 0) return fail("rte_eth_dev_configure 失败: " + RteErr(rc));
   self->configured_ = true;
 
@@ -155,6 +172,32 @@ bool DpdkEndpoint::LinkUp() const {
   return rte_eth_link_get_nowait(port_, &link) == 0 && link.link_status == RTE_ETH_LINK_UP;
 }
 
+// 补 Eth / IPv4 / UDP 头和 offload 标志，挂进 tx 队列。载荷已经在 mbuf 的 kHeaderLen 处，
+// mbuf 的数据长度正好是整帧。失败时释放 mbuf 并计数。
+bool DpdkEndpoint::FinishFrame(rte_mbuf* m, std::size_t payload_len) {
+  const frame::UdpCsum mode = !udp_checksum_     ? frame::UdpCsum::kNone
+                              : tx_csum_offload_ ? frame::UdpCsum::kPseudoHeader
+                                                 : frame::UdpCsum::kFull;
+  const std::size_t need = frame::kHeaderLen + payload_len;
+  const std::size_t n = frame::EncodeInPlace(addr_, payload_len, ip_id_++, mode,
+                                             MutBytes(rte_pktmbuf_mtod(m, u8*), need));
+  if (n != need) {  // 只可能是长度越界，调用方已经挡住；兜底防静默发出半帧
+    rte_pktmbuf_free(m);
+    ++send_fail_;
+    std::snprintf(err_, sizeof err_, "帧编码失败（%zu B）", payload_len);
+    return false;
+  }
+  if (mode == frame::UdpCsum::kPseudoHeader) {
+    // 网卡要靠 l2_len / l3_len 找到 UDP 头。RTE_MBUF_F_TX_IPV4 必须带上（UDP offload 的前提），
+    // 但不带 RTE_MBUF_F_TX_IP_CKSUM：IP 头校验和已经软件算好
+    m->l2_len = frame::kEthLen;
+    m->l3_len = frame::kIpv4Len;
+    m->ol_flags |= RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_UDP_CKSUM;
+  }
+  txq_[qcount_++] = m;
+  return true;
+}
+
 bool DpdkEndpoint::Enqueue(Bytes pkt) {
   rte_mbuf* m = rte_pktmbuf_alloc(pool_);
   if (m == nullptr) {
@@ -171,15 +214,44 @@ bool DpdkEndpoint::Enqueue(Bytes pkt) {
     std::snprintf(err_, sizeof err_, "报文 %zu B 超出 mbuf 容量", pkt.size());
     return false;
   }
-  const std::size_t n =
-      frame::Encode(addr_, pkt, ip_id_++, udp_checksum_, MutBytes(reinterpret_cast<u8*>(p), need));
-  if (n != need) {  // 只可能是长度越界，上面已经挡住；兜底防静默发出半帧
+  // 拷贝路径：报文从调用方的缓冲拷进 mbuf。零拷贝路径（AcquireTx）没有这一步
+  if (!pkt.empty()) std::memcpy(p + frame::kHeaderLen, pkt.data(), pkt.size());
+  return FinishFrame(m, pkt.size());
+}
+
+MutBytes DpdkEndpoint::AcquireTx(std::size_t max_len) {
+  if (!zero_copy_tx_ || pending_tx_ != nullptr) return {};  // 契约：同一时刻只借一块
+  rte_mbuf* m = rte_pktmbuf_alloc(pool_);
+  if (m == nullptr) return {};  // 调用方会改走 SendQueued，池耗尽在那里计数
+  // 先按上限把整帧空间 append 出来，CommitTx 时再截到实际长度
+  const std::size_t need = frame::kHeaderLen + max_len;
+  char* p = need <= 0xFFFF ? rte_pktmbuf_append(m, u16(need)) : nullptr;
+  if (p == nullptr) {
+    rte_pktmbuf_free(m);
+    return {};
+  }
+  pending_tx_ = m;
+  return MutBytes(reinterpret_cast<u8*>(p) + frame::kHeaderLen, max_len);
+}
+
+bool DpdkEndpoint::CommitTx(std::size_t len, Time now) {
+  rte_mbuf* m = pending_tx_;
+  pending_tx_ = nullptr;
+  if (m == nullptr) return false;
+  if (len == 0) {  // 放弃：归还
+    rte_pktmbuf_free(m);
+    return true;
+  }
+  const std::size_t room = std::size_t(m->data_len) - frame::kHeaderLen;
+  if (len > room) {  // 调用方写超了借出的长度：不发半帧
     rte_pktmbuf_free(m);
     ++send_fail_;
-    std::snprintf(err_, sizeof err_, "帧编码失败（%zu B）", pkt.size());
+    std::snprintf(err_, sizeof err_, "CommitTx 长度 %zu 超过借出的 %zu", len, room);
     return false;
   }
-  txq_[qcount_++] = m;
+  if (len < room) rte_pktmbuf_trim(m, u16(room - len));
+  if (!FinishFrame(m, len)) return false;
+  if (qcount_ >= burst_) return FlushSend(now);
   return true;
 }
 
@@ -212,7 +284,10 @@ bool DpdkEndpoint::FlushSend(Time /*now*/) {
   return all;
 }
 
-std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
+// Recv 与 RecvEach 共用的收包循环：过滤、校验、计数都在这里，只有"怎么交付"不同。
+// deliver 拿到的载荷视图指向 mbuf（多段时指向 scratch_），在 mbuf 释放之前有效。
+template <class Deliver>
+std::size_t DpdkEndpoint::RecvImpl(Deliver&& deliver) {
   ++poll_calls_;
   ++rx_bursts_;
   const u16 got = rte_eth_rx_burst(port_, 0, rxv_.data(), u16(burst_));
@@ -241,9 +316,23 @@ std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
       f = Bytes(static_cast<const u8*>(d), m->pkt_len);
     }
 
+    // 开了 rx offload 时看网卡的结论：GOOD = 已验过；NONE = 校验和字段没算完，但数据完整性
+    // 已由对端保证（virtio 的 NEEDS_CSUM，此时字段里只是伪头部分和，软件验反而会误判）；
+    // BAD 直接丢；UNKNOWN 才自己验。
+    bool verify = udp_checksum_;
+    if (rx_csum_offload_) {
+      const u64 l4 = m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK;
+      if (l4 == RTE_MBUF_F_RX_L4_CKSUM_BAD) {
+        ++rx_bad_csum_;
+        continue;
+      }
+      if (l4 == RTE_MBUF_F_RX_L4_CKSUM_GOOD || l4 == RTE_MBUF_F_RX_L4_CKSUM_NONE) {
+        verify = false;
+        ++rx_csum_trusted_;
+      }
+    }
     Bytes payload;
-    const frame::Verdict v =
-        frame::Decode(f, addr_.src_ip, addr_.src_port, udp_checksum_, &payload);
+    const frame::Verdict v = frame::Decode(f, addr_.src_ip, addr_.src_port, verify, &payload);
     switch (v) {
       case frame::Verdict::kOk:
         break;
@@ -262,10 +351,7 @@ std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
     }
     if (payload.empty()) continue;  // 0 长度报文对协议无意义，与 UdpSocket 一致
 
-    if (out->size() < n + 1) out->emplace_back();
-    // 这就是原型的那一次接收拷贝：mbuf → vector。容量够时 assign 不重新分配
-    (*out)[n].data.assign(payload.begin(), payload.end());
-    (*out)[n].at = now;
+    deliver(n, payload);
     ++n;
     ++recv_;
   }
@@ -274,10 +360,25 @@ std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
   return n;
 }
 
+std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
+  return RecvImpl(
+      [out, now](std::size_t n, Bytes payload) {
+        if (out->size() < n + 1) out->emplace_back();
+        // 拷贝路径：mbuf → vector。容量够时 assign 不重新分配
+        (*out)[n].data.assign(payload.begin(), payload.end());
+        (*out)[n].at = now;
+      });
+}
+
+std::size_t DpdkEndpoint::RecvEach(RxSink sink, Time now) {
+  // 零拷贝路径：直接把 mbuf 里的载荷交给回调（Transport::OnPacket），回调返回后才释放 mbuf
+  return RecvImpl([sink, now](std::size_t, Bytes payload) { sink.fn(sink.ctx, payload, now); });
+}
+
 void DpdkEndpoint::ResetCounters() {
   IoEndpoint::ResetCounters();
   rx_bursts_ = tx_bursts_ = tx_nombuf_ = 0;
-  rx_filtered_ = rx_malformed_ = rx_bad_csum_ = 0;
+  rx_filtered_ = rx_malformed_ = rx_bad_csum_ = rx_csum_trusted_ = 0;
 }
 
 }  // namespace xport
