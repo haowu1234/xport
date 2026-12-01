@@ -228,6 +228,17 @@ TEST(CopaPacingRateIsTwiceCwndOverStandingRtt) {
   CHECK(Near(double(cc.PacingRateBps(20'000)), expect, expect * 1e-6));
 }
 
+TEST(CopaPacingRateUsesMicrosecondStandingRtt) {
+  // 回环 / 数据中心 RTT 只有十几微秒。RTT 曾被下限钳在 100 µs：速率压在 2·cwnd / 100 µs，
+  // 在途不到窗口一半，慢启动"用了一半以上"的判据不成立，窗口不翻倍——速率与窗口互锁。
+  CopaCc cc;
+  cc.OnAck(Ack(0, 10, 10, kMss));
+  const double expect = 2.0 * double(10 * kMss) / 10e-6;
+  CHECK(Near(double(cc.PacingRateBps(10)), expect, expect * 1e-6));
+  CopaCc fresh;  // 还没有 RTT 样本、调用方也给 0：不能除零
+  CHECK(fresh.PacingRateBps(0) > 0);
+}
+
 TEST(CopaCwndStaysWithinBounds) {
   CopaCc cc;
   // 持续空队列：慢启动每个 RTT 翻倍，不能越过 max_cwnd。
@@ -693,4 +704,45 @@ TEST(CopaSimTwoCopaFlowsStayFairWithModeSwitch) {
   CHECK(jain >= 0.95);
   CHECK(r.a_competitive_frac < 0.2);
   CHECK(r.a_mbps + r.b_mbps > 0.9 * 40.0);
+}
+
+// 10 µs RTT、10 Gbps：pacing 若按 100 µs 的 RTT 下限算速率，在途只有窗口的两成多，
+// 慢启动永远退不出、也不再翻倍，cwnd 停在 26.7 KB，吞吐被锁在 2·cwnd / 100 µs ≈ 4.4 Gbps。
+// 修复前 goodput 4.1 Gbps，直到传输尾声都在慢启动里、d_q 恒为 0；修复后 9.2 Gbps，
+// cwnd 在 1.3 BDP 附近按 Copa 的目标振荡。只断言吞吐：修复后的 cwnd（约 18 KB）反而比锁死时小，
+// 慢启动状态在结束时刻两边都已退出，都守不住这个缺陷。
+// 带宽不取更高：SimLink 的串行化时间按整微秒取整，更快的链路等于不限速（10 Gbps 下 1400 B
+// 包 1.12 µs 也会舍成 1 µs，实际可用约 10.9 Gbps 载荷）。
+TEST(CopaSimMicrosecondRttIsNotPacingLocked) {
+  LinkParams p;
+  p.delay_us = 5;
+  p.bandwidth_mbps = 10'000;
+  TransportConfig cfg;
+  cfg.cc.algo = CcAlgo::kCopa;
+  cfg.initial_max_data = 64ull << 20;
+  cfg.recv_window_bytes = 64ull << 20;
+  SimLink link(p);
+  Transport a(link, 1, 2, cfg);
+  Transport b(link, 2, 1, cfg);
+  const auto data = Payload(16u << 20);
+  const u32 sid = a.OpenStream();
+  a.Write(sid, Bytes(data));
+  std::vector<u8> got;
+  std::vector<u8> pkt;
+  Time now = 0;
+  for (; now < 200'000 && !(a.SendComplete() && got.size() == data.size()); ++now) {
+    a.Tick(now);
+    b.Tick(now);
+    while (link.Poll(1, &pkt, now)) a.OnPacket(Bytes(pkt), now);
+    while (link.Poll(2, &pkt, now)) b.OnPacket(Bytes(pkt), now);
+    for (Bytes v = b.Peek(sid); !v.empty(); v = b.Peek(sid)) {
+      got.insert(got.end(), v.begin(), v.end());
+      b.Consume(sid, v.size());
+    }
+  }
+  CHECK(got == data);
+  const double gbps = double(data.size()) * 8.0 / double(now) / 1000.0;
+  std::printf("    goodput %.2f Gbps, cwnd %.1f KB, slow start %d, %llu us\n", gbps,
+              double(a.Cwnd()) / 1024.0, int(a.copa().InSlowStart()), (unsigned long long)now);
+  CHECK(gbps > 7.0);
 }
