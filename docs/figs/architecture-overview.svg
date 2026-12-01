@@ -1,0 +1,269 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900" role="img" aria-label="xport architecture: Application, Transport protocol core, IoEndpoint and three backends, plus the life of a packet">
+<defs>
+  <style>
+    text { font-family: Inter, -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; }
+    .mono { font-family: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
+    .h1 { font-size: 64px; font-weight: 800; fill: #0B1F3A; letter-spacing: -1.5px; }
+    .sub { font-size: 22px; fill: #64748B; }
+    .card-title { font-size: 26px; font-weight: 700; fill: #0B1F3A; }
+    .api { font-size: 18px; fill: #1E293B; }
+    .muted { font-size: 16px; fill: #64748B; }
+    .caps { font-size: 13.5px; font-weight: 700; fill: #94A3B8; letter-spacing: 1.6px; }
+    .lbl-blue { font-size: 16.5px; font-weight: 600; fill: #2563EB; }
+    .lbl-orange { font-size: 16.5px; font-weight: 600; fill: #EA580C; }
+    .t-title { font-size: 30px; font-weight: 700; fill: #FFFFFF; }
+    .t-sub { font-size: 17px; fill: #93A4C3; }
+    .m-title { font-size: 19px; font-weight: 700; fill: #FFFFFF; }
+    .m-desc { font-size: 16px; fill: #B6C4DE; }
+    .b-title { font-size: 18px; font-weight: 700; fill: #0F766E; }
+    .b-desc { font-size: 15px; fill: #475569; }
+    .s-title { font-size: 21px; font-weight: 700; fill: #0B1F3A; }
+    .s-desc { font-size: 16px; fill: #64748B; }
+  </style>
+  <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="2" r="1" fill="#E2E8F0"/>
+  </pattern>
+  <linearGradient id="navy" x1="0" y1="0" x2="0.4" y2="1">
+    <stop offset="0" stop-color="#10284B"/>
+    <stop offset="1" stop-color="#0A1A33"/>
+  </linearGradient>
+  <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+    <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.08"/>
+  </filter>
+  <filter id="shadow-strong" x="-10%" y="-10%" width="120%" height="130%">
+    <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#0B1F3A" flood-opacity="0.28"/>
+  </filter>
+  <marker id="ah-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9" fill="none" stroke="#2563EB" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+  <marker id="ah-orange" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9" fill="none" stroke="#F97316" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  </marker>
+</defs>
+
+<!-- background -->
+<rect width="1600" height="900" fill="#F8FAFC"/>
+<rect width="1600" height="900" fill="url(#dots)"/>
+
+<!-- title -->
+<text x="56" y="96" class="h1">xport</text>
+<text x="58" y="134" class="sub">Reliable multistream transport over UDP · one protocol core, three interchangeable backends</text>
+
+<!-- legend -->
+<g transform="translate(1330,72)">
+  <line x1="0" y1="0" x2="56" y2="0" stroke="#2563EB" stroke-width="2.5" marker-end="url(#ah-blue)"/>
+  <text x="72" y="5" class="muted" style="font-size:16px;fill:#334155">data path</text>
+  <line x1="0" y1="32" x2="56" y2="32" stroke="#F97316" stroke-width="2.5" stroke-dasharray="7 6" marker-end="url(#ah-orange)"/>
+  <text x="72" y="37" class="muted" style="font-size:16px;fill:#334155">feedback</text>
+</g>
+
+<!-- ================= Application ================= -->
+<g filter="url(#shadow)">
+  <rect x="48" y="200" width="320" height="444" rx="18" fill="#FFFFFF" stroke="#E2E8F0"/>
+</g>
+<g transform="translate(76,236)" fill="none" stroke="#2563EB" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="0" y="0" width="40" height="40" rx="11" fill="#EFF6FF" stroke="none"/>
+  <polyline points="15,13 9,20 15,27"/><polyline points="25,13 31,20 25,27"/>
+</g>
+<text x="130" y="265" class="card-title">Application</text>
+<line x1="76" y1="300" x2="340" y2="300" stroke="#EEF2F7"/>
+<text x="76" y="342" class="caps">SEND</text>
+<text x="76" y="370" class="mono api">OpenStream() · Write()</text>
+<text x="76" y="414" class="caps">DRIVE</text>
+<text x="76" y="442" class="mono api">Tick(now) · NextWakeup()</text>
+<text x="76" y="470" class="mono api">PollRecv(now)</text>
+<text x="76" y="514" class="caps">RECEIVE</text>
+<text x="76" y="542" class="mono api">Peek() · Consume()</text>
+<line x1="76" y1="580" x2="340" y2="580" stroke="#EEF2F7"/>
+<g transform="translate(76,598)" fill="none" stroke="#64748B" stroke-width="1.8" stroke-linecap="round">
+  <circle cx="9" cy="9" r="8"/><polyline points="9,4.5 9,9 12,11"/>
+</g>
+<text x="102" y="612" class="muted">time is injected by the caller</text>
+
+<!-- App <-> Transport arrows -->
+<line x1="372" y1="300" x2="500" y2="300" stroke="#2563EB" stroke-width="2.5" marker-end="url(#ah-blue)"/>
+<g transform="translate(412,281)"><circle r="11" fill="#2563EB"/><text y="4.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#FFFFFF">1</text></g>
+<text x="430" y="286" class="lbl-blue">Write</text>
+<line x1="500" y1="540" x2="372" y2="540" stroke="#2563EB" stroke-width="2.5" marker-end="url(#ah-blue)"/>
+<g transform="translate(402,563)"><circle r="11" fill="#2563EB"/><text y="4.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#FFFFFF">4</text></g>
+<text x="420" y="568" class="lbl-blue">readable</text>
+<text x="420" y="588" class="lbl-blue">bytes</text>
+
+<!-- ================= Transport ================= -->
+<g filter="url(#shadow-strong)">
+  <rect x="508" y="180" width="520" height="484" rx="22" fill="url(#navy)"/>
+</g>
+<rect x="508.5" y="180.5" width="519" height="483" rx="21.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08"/>
+<!-- hub icon -->
+<g transform="translate(536,212)" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round">
+  <rect x="0" y="0" width="48" height="48" rx="13" fill="#2563EB" fill-opacity="0.22" stroke="none"/>
+  <line x1="24" y1="24" x2="12" y2="13"/><line x1="24" y1="24" x2="36" y2="13"/><line x1="24" y1="24" x2="24" y2="38"/>
+  <circle cx="24" cy="24" r="5.5" fill="#93C5FD" stroke="none"/>
+  <circle cx="12" cy="13" r="3.5" fill="#0A1A33"/><circle cx="36" cy="13" r="3.5" fill="#0A1A33"/><circle cx="24" cy="38" r="3.5" fill="#0A1A33"/>
+</g>
+<text x="600" y="234" class="t-title">Transport</text>
+<text x="601" y="258" class="t-sub">single-threaded protocol core</text>
+
+<!-- module cards -->
+<g>
+  <!-- 1 scheduler -->
+  <rect x="532" y="284" width="472" height="84" rx="14" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.09"/>
+  <g transform="translate(552,302)" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round">
+    <rect x="0" y="0" width="48" height="48" rx="12" fill="#3B82F6" fill-opacity="0.18" stroke="none"/>
+    <line x1="13" y1="16" x2="35" y2="16"/><line x1="13" y1="24" x2="29" y2="24"/><line x1="13" y1="32" x2="33" y2="32"/>
+  </g>
+  <g transform="translate(600,304)"><circle r="11" fill="#2563EB"/><text y="4.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#FFFFFF">2</text></g>
+  <text x="620" y="320" class="m-title">Stream scheduler</text>
+  <text x="620" y="346" class="m-desc">DRR, byte-fair · frames coalesced per packet</text>
+
+  <!-- 2 congestion control -->
+  <rect x="532" y="380" width="472" height="84" rx="14" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.09"/>
+  <g transform="translate(552,398)" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="0" y="0" width="48" height="48" rx="12" fill="#3B82F6" fill-opacity="0.18" stroke="none"/>
+    <polyline points="12,33 20,25 26,29 36,16"/><polyline points="30,16 36,16 36,22"/>
+  </g>
+  <text x="620" y="416" class="m-title">Congestion control + pacing</text>
+  <text x="620" y="442" class="m-desc">CUBIC + HyStart++ · Reno · BBR v1/v2/v3 · Copa</text>
+
+  <!-- 3 loss recovery -->
+  <rect x="532" y="476" width="472" height="84" rx="14" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.09"/>
+  <g transform="translate(552,494)" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="0" y="0" width="48" height="48" rx="12" fill="#3B82F6" fill-opacity="0.18" stroke="none"/>
+    <path d="M34 20 A11 11 0 1 0 35 28"/><polyline points="35,13 35,20 28,20"/>
+  </g>
+  <g transform="translate(600,496)"><circle r="11" fill="#F97316"/><text y="4.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#FFFFFF">6</text></g>
+  <text x="620" y="512" class="m-title">Loss recovery</text>
+  <text x="620" y="538" class="m-desc">range ACKs · threshold detection · PTO</text>
+
+  <!-- 4 receive + flow control -->
+  <rect x="532" y="572" width="472" height="84" rx="14" fill="#FFFFFF" fill-opacity="0.05" stroke="#FFFFFF" stroke-opacity="0.09"/>
+  <g transform="translate(552,590)" fill="none" stroke="#93C5FD" stroke-width="2.2" stroke-linecap="round">
+    <rect x="0" y="0" width="48" height="48" rx="12" fill="#3B82F6" fill-opacity="0.18" stroke="none"/>
+    <circle cx="24" cy="24" r="11" stroke-dasharray="5 3"/>
+    <path d="M24 13 A11 11 0 0 1 35 24" stroke="#FFFFFF" stroke-width="3"/>
+  </g>
+  <g transform="translate(600,592)"><circle r="11" fill="#2563EB"/><text y="4.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#FFFFFF">4</text></g>
+  <text x="620" y="608" class="m-title">Receive + flow control</text>
+  <text x="620" y="634" class="m-desc">per-stream rings · zero-copy Peek · MAX_DATA</text>
+</g>
+
+<!-- feedback fan-out inside Transport -->
+<line x1="1016" y1="411" x2="1016" y2="603" stroke="#F97316" stroke-width="2" stroke-dasharray="5 5"/>
+<line x1="1016" y1="411" x2="996" y2="411" stroke="#F97316" stroke-width="2" marker-end="url(#ah-orange)"/>
+<rect x="888" y="400" width="104" height="22" rx="11" fill="#F97316" fill-opacity="0.14" stroke="#F97316" stroke-opacity="0.55"/>
+<text x="940" y="415.5" text-anchor="middle" style="font-size:14px;font-weight:600;fill:#FDBA74">RTT · loss</text>
+<line x1="1016" y1="507" x2="996" y2="507" stroke="#F97316" stroke-width="2" marker-end="url(#ah-orange)"/>
+<rect x="880" y="496" width="112" height="22" rx="11" fill="#F97316" fill-opacity="0.14" stroke="#F97316" stroke-opacity="0.55"/>
+<text x="936" y="511.5" text-anchor="middle" style="font-size:14px;font-weight:600;fill:#FDBA74">ACK ranges</text>
+<line x1="1016" y1="603" x2="996" y2="603" stroke="#F97316" stroke-width="2" marker-end="url(#ah-orange)"/>
+<rect x="886" y="592" width="106" height="22" rx="11" fill="#F97316" fill-opacity="0.14" stroke="#F97316" stroke-opacity="0.55"/>
+<text x="939" y="607.5" text-anchor="middle" style="font-size:14px;font-weight:600;fill:#FDBA74">MAX_DATA</text>
+
+<!-- Transport <-> IoEndpoint arrows -->
+<line x1="1032" y1="300" x2="1160" y2="300" stroke="#2563EB" stroke-width="2.5" marker-end="url(#ah-blue)"/>
+<g transform="translate(1068,281)"><circle r="11" fill="#2563EB"/><text y="4.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#FFFFFF">3</text></g>
+<text x="1086" y="286" class="lbl-blue">packets</text>
+<line x1="1160" y1="540" x2="1016" y2="540" stroke="#F97316" stroke-width="2.5" stroke-dasharray="7 6"/>
+<g transform="translate(1046,563)"><circle r="11" fill="#F97316"/><text y="4.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#FFFFFF">5</text></g>
+<text x="1063" y="568" class="lbl-orange">ACK · credit</text>
+<text x="1063" y="588" class="lbl-orange">from peer</text>
+
+<!-- ================= IoEndpoint ================= -->
+<g filter="url(#shadow)">
+  <rect x="1168" y="200" width="384" height="156" rx="18" fill="#FFFFFF" stroke="#E2E8F0"/>
+</g>
+<g transform="translate(1196,226)" fill="none" stroke="#2563EB" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="0" y="0" width="40" height="40" rx="11" fill="#EFF6FF" stroke="none"/>
+  <rect x="11" y="13" width="18" height="14" rx="3"/><line x1="16" y1="13" x2="16" y2="8"/><line x1="24" y1="13" x2="24" y2="8"/><line x1="20" y1="27" x2="20" y2="33"/>
+</g>
+<text x="1250" y="255" class="card-title">IoEndpoint</text>
+<line x1="1196" y1="282" x2="1524" y2="282" stroke="#EEF2F7"/>
+<text x="1196" y="314" class="mono api" style="font-size:17px">Send · SendQueued · FlushSend</text>
+<text x="1196" y="340" class="mono api" style="font-size:17px">Recv · RecvEach</text>
+
+<text x="1170" y="386" class="caps">IMPLEMENTATIONS</text>
+
+<!-- backends -->
+<g>
+  <g filter="url(#shadow)"><rect x="1168" y="400" width="384" height="72" rx="14" fill="#FFFFFF" stroke="#CCEFEA"/></g>
+  <rect x="1168" y="414" width="4" height="44" rx="2" fill="#14B8A6"/>
+  <g transform="translate(1190,416)" fill="none" stroke="#0D9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="0" y="0" width="40" height="40" rx="11" fill="#F0FDFA" stroke="none"/>
+    <polyline points="8,21 13,21 16,13 21,28 25,17 28,21 32,21"/>
+  </g>
+  <text x="1246" y="431" class="b-title">SimEndpoint + SimLink</text>
+  <text x="1246" y="454" class="b-desc">virtual time · seeded RNG · deterministic</text>
+
+  <g filter="url(#shadow)"><rect x="1168" y="486" width="384" height="72" rx="14" fill="#FFFFFF" stroke="#CCEFEA"/></g>
+  <rect x="1168" y="500" width="4" height="44" rx="2" fill="#14B8A6"/>
+  <g transform="translate(1190,502)" fill="none" stroke="#0D9488" stroke-width="2" stroke-linecap="round">
+    <rect x="0" y="0" width="40" height="40" rx="11" fill="#F0FDFA" stroke="none"/>
+    <circle cx="20" cy="20" r="10"/><ellipse cx="20" cy="20" rx="4.5" ry="10"/><line x1="10" y1="20" x2="30" y2="20"/>
+  </g>
+  <text x="1246" y="517" class="b-title">UdpSocket</text>
+  <text x="1246" y="540" class="b-desc">nonblocking · batched send / recv</text>
+
+  <g filter="url(#shadow)"><rect x="1168" y="572" width="384" height="72" rx="14" fill="#FFFFFF" stroke="#CCEFEA"/></g>
+  <rect x="1168" y="586" width="4" height="44" rx="2" fill="#14B8A6"/>
+  <g transform="translate(1190,588)" fill="none" stroke="#0D9488" stroke-width="2" stroke-linecap="round">
+    <rect x="0" y="0" width="40" height="40" rx="11" fill="#F0FDFA" stroke="none"/>
+    <rect x="12" y="12" width="16" height="16" rx="3"/>
+    <line x1="16" y1="8" x2="16" y2="12"/><line x1="24" y1="8" x2="24" y2="12"/>
+    <line x1="16" y1="28" x2="16" y2="32"/><line x1="24" y1="28" x2="24" y2="32"/>
+    <line x1="8" y1="16" x2="12" y2="16"/><line x1="8" y1="24" x2="12" y2="24"/>
+    <line x1="28" y1="16" x2="32" y2="16"/><line x1="28" y1="24" x2="32" y2="24"/>
+  </g>
+  <text x="1246" y="603" class="b-title">DpdkEndpoint</text>
+  <text x="1246" y="626" class="b-desc">optional · kernel bypass</text>
+</g>
+
+<!-- ================= Life of a packet ================= -->
+<text x="56" y="722" class="caps">LIFE OF A PACKET</text>
+<line x1="120" y1="770" x2="936" y2="770" stroke="#2563EB" stroke-width="2.5"/>
+<line x1="936" y1="770" x2="1480" y2="770" stroke="#F97316" stroke-width="2.5" stroke-dasharray="7 6"/>
+
+<g text-anchor="middle">
+  <g transform="translate(120,770)">
+    <circle r="22" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.5"/>
+    <text y="7" style="font-size:19px;font-weight:700;fill:#2563EB">1</text>
+    <text y="60" class="s-title">Write</text>
+    <text y="86" class="s-desc">bytes appended</text>
+    <text y="108" class="s-desc">to a stream</text>
+  </g>
+  <g transform="translate(392,770)">
+    <circle r="22" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.5"/>
+    <text y="7" style="font-size:19px;font-weight:700;fill:#2563EB">2</text>
+    <text y="60" class="s-title">Schedule</text>
+    <text y="86" class="s-desc">DRR picks streams,</text>
+    <text y="108" class="s-desc">frames share a packet</text>
+  </g>
+  <g transform="translate(664,770)">
+    <circle r="22" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.5"/>
+    <text y="7" style="font-size:19px;font-weight:700;fill:#2563EB">3</text>
+    <text y="60" class="s-title">Pace + send</text>
+    <text y="86" class="s-desc">cwnd and pacing tokens</text>
+    <text y="108" class="s-desc">gate the wire</text>
+  </g>
+  <g transform="translate(936,770)">
+    <circle r="22" fill="#FFFFFF" stroke="#2563EB" stroke-width="2.5"/>
+    <text y="7" style="font-size:19px;font-weight:700;fill:#2563EB">4</text>
+    <text y="60" class="s-title">Reassemble</text>
+    <text y="86" class="s-desc">peer writes into its</text>
+    <text y="108" class="s-desc">per-stream receive ring</text>
+  </g>
+  <g transform="translate(1208,770)">
+    <circle r="22" fill="#FFFFFF" stroke="#F97316" stroke-width="2.5"/>
+    <text y="7" style="font-size:19px;font-weight:700;fill:#EA580C">5</text>
+    <text y="60" class="s-title">Acknowledge</text>
+    <text y="86" class="s-desc">range ACK + MAX_DATA;</text>
+    <text y="108" class="s-desc">Consume() returns credit</text>
+  </g>
+  <g transform="translate(1480,770)">
+    <circle r="22" fill="#FFFFFF" stroke="#F97316" stroke-width="2.5"/>
+    <text y="7" style="font-size:19px;font-weight:700;fill:#EA580C">6</text>
+    <text y="60" class="s-title">Recover</text>
+    <text y="86" class="s-desc">lost bytes resent with a</text>
+    <text y="108" class="s-desc">new packet number</text>
+  </g>
+</g>
+</svg>
