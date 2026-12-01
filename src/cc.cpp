@@ -43,7 +43,11 @@ CubicCc::CubicCc(const CcConfig& cfg) : cfg_(cfg) {
 }
 
 u64 CubicCc::PacingRateBps(u64 srtt_us) const {
-  const double srtt_s = std::max(double(srtt_us) / 1e6, 1e-4);
+  // 下限只为防除零，取 1 µs（时钟粒度）。曾经是 100 µs：RTT 低于它时 pacing 速率被压在
+  // cwnd / 100 µs，在途只剩窗口的零头，IsCwndLimited 判"没用满"不增窗，速率又跟着窗口
+  // 不涨——互相锁死（10 µs RTT 的回环上 cwnd 停在约 46 KB、在途约 10 KB）。
+  // RFC 9002 §7.8：受 pacing 拖慢的发送方不该把自己当成应用受限。
+  const double srtt_s = std::max(double(srtt_us) / 1e6, 1e-6);
   const double gain =
       phase_ == CcPhase::kSlowStart ? cfg_.pacing_gain_ss : cfg_.pacing_gain_ca;
   return u64(cwnd_ / srtt_s * gain);

@@ -171,6 +171,17 @@ TEST(PacingRateFollowsCwndOverSrtt) {
   CHECK_EQ(cc.PacingRateBps(40'000), u64(double(cc.cwnd()) / 0.04 * 1.25));
 }
 
+TEST(PacingRateUsesMicrosecondSrtt) {
+  // 数据中心 / 回环 RTT 只有几微秒到几十微秒。SRTT 曾被下限钳在 100 µs，pacing 速率
+  // 于是被压在 cwnd / 100 µs，在途只有窗口的零头，cwnd 验证（RFC 7661）判"没用满"
+  // 不增窗——速率与窗口互相锁死。RFC 9002 §7.8：受 pacing 拖慢不该算应用受限。
+  CubicCc cc;
+  cc.OnAck(490 * kMss, 1, 0, 10, 10);
+  CHECK_EQ(cc.PacingRateBps(10), u64(double(500 * kMss) / 10e-6 * 2.0));
+  CHECK_EQ(cc.PacingRateBps(1), u64(double(500 * kMss) / 1e-6 * 2.0));
+  CHECK(cc.PacingRateBps(0) > 0);  // 还没有 RTT 样本时也不能除零
+}
+
 TEST(RenoModeHalvesAndGrowsLinearly) {
   CcConfig cfg;
   cfg.algo = CcAlgo::kReno;
