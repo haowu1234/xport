@@ -1,0 +1,283 @@
+#include "xport/dpdk.h"
+
+#include <rte_eal.h>
+#include <rte_dev.h>
+#include <rte_errno.h>
+#include <rte_ethdev.h>
+#include <rte_lcore.h>
+#include <rte_mbuf.h>
+#include <rte_mempool.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace xport {
+
+namespace {
+
+// EAL 状态是进程级的。失败后 DPDK 不允许同一进程再 init，所以把第一次的结果记下来。
+bool g_eal_tried = false;
+bool g_eal_ok = false;
+std::string g_eal_err;
+
+std::string RteErr(int rc) { return rte_strerror(rc < 0 ? -rc : rc); }
+
+}  // namespace
+
+bool DpdkInit(const std::vector<std::string>& eal_args, std::string* err) {
+  if (g_eal_tried) {
+    if (!g_eal_ok && err) *err = g_eal_err;
+    return g_eal_ok;
+  }
+  g_eal_tried = true;
+
+  // rte_eal_init 会重排 argv、并可能在进程生命周期内持有其中的指针，存储必须常驻
+  static std::vector<std::string> store;
+  static std::vector<char*> argv;
+  store.clear();
+  store.emplace_back("xport");
+  store.insert(store.end(), eal_args.begin(), eal_args.end());
+  argv.clear();
+  for (auto& s : store) argv.push_back(s.data());
+  argv.push_back(nullptr);
+
+  if (rte_eal_init(int(store.size()), argv.data()) < 0) {
+    g_eal_err = "rte_eal_init 失败: " + RteErr(rte_errno) +
+                "（常见原因：没有 hugepage、不是 root、--file-prefix 与其它 DPDK 进程冲突）";
+    if (err) *err = g_eal_err;
+    return false;
+  }
+  g_eal_ok = true;
+  return true;
+}
+
+bool DpdkProbe(const std::string& devargs, std::string* err) {
+  if (!g_eal_ok) {
+    if (err) *err = "EAL 未初始化：先调用 DpdkInit";
+    return false;
+  }
+  const int rc = rte_dev_probe(devargs.c_str());
+  if (rc != 0) {
+    if (err) *err = "rte_dev_probe(" + devargs + ") 失败: " + RteErr(rc);
+    return false;
+  }
+  return true;
+}
+
+void DpdkCleanup() {
+  if (g_eal_ok) rte_eal_cleanup();
+  g_eal_ok = false;
+}
+
+DpdkEndpoint::~DpdkEndpoint() {
+  if (qcount_ > 0) rte_pktmbuf_free_bulk(txq_.data(), unsigned(qcount_));
+  if (started_) rte_eth_dev_stop(port_);
+  if (configured_) rte_eth_dev_close(port_);
+  // 池要在端口关掉之后才能释放：rx 描述符里还挂着池里的 mbuf
+  if (pool_) rte_mempool_free(pool_);
+}
+
+std::unique_ptr<DpdkEndpoint> DpdkEndpoint::Open(const DpdkConfig& cfg, std::string* err) {
+  const auto fail = [err](const std::string& m) {
+    if (err) *err = m;
+    return std::unique_ptr<DpdkEndpoint>();
+  };
+  if (!g_eal_ok) return fail("EAL 未初始化：先调用 DpdkInit");
+  if (cfg.burst == 0 || cfg.burst > 512) return fail("burst 必须在 1..512");
+
+  auto self = std::unique_ptr<DpdkEndpoint>(new DpdkEndpoint());
+  self->burst_ = cfg.burst;
+  self->udp_checksum_ = cfg.udp_checksum;
+
+  if (!frame::ParseIpv4(cfg.local_ip.c_str(), &self->addr_.src_ip)) {
+    return fail("local_ip 非法: " + cfg.local_ip);
+  }
+  if (!frame::ParseIpv4(cfg.peer_ip.c_str(), &self->addr_.dst_ip)) {
+    return fail("peer_ip 非法: " + cfg.peer_ip);
+  }
+  self->addr_.src_port = cfg.local_port;
+  self->addr_.dst_port = cfg.peer_port;
+  self->addr_.dst_mac = cfg.peer_mac;
+
+  u16 port = 0;
+  if (rte_eth_dev_get_port_by_name(cfg.device.c_str(), &port) != 0) {
+    return fail("找不到 ethdev: " + cfg.device +
+                "（vdev 要写进 EAL 参数 --vdev；PCI 网卡要先绑定到 vfio-pci）");
+  }
+  self->port_ = port;
+
+  // 全零配置：不开任何 offload、不开 RSS。原型先跑通最朴素的路径，offload 逐个加、逐个测
+  rte_eth_conf conf;
+  std::memset(&conf, 0, sizeof conf);
+  int rc = rte_eth_dev_configure(port, 1, 1, &conf);
+  if (rc != 0) return fail("rte_eth_dev_configure 失败: " + RteErr(rc));
+  self->configured_ = true;
+
+  u16 nrx = cfg.rx_desc, ntx = cfg.tx_desc;
+  rc = rte_eth_dev_adjust_nb_rx_tx_desc(port, &nrx, &ntx);
+  if (rc != 0) return fail("调整描述符数失败: " + RteErr(rc));
+
+  // vdev 没有 NUMA 归属（返回 SOCKET_ID_ANY），按当前核所在的节点分配
+  int socket = rte_eth_dev_socket_id(port);
+  if (socket < 0) socket = int(rte_socket_id());
+
+  char name[RTE_MEMPOOL_NAMESIZE];
+  std::snprintf(name, sizeof name, "xport_p%u", unsigned(port));
+  self->pool_ = rte_pktmbuf_pool_create(name, cfg.mbufs, /*cache=*/256, /*priv=*/0,
+                                        RTE_MBUF_DEFAULT_BUF_SIZE, socket);
+  if (!self->pool_) return fail("mbuf 池创建失败: " + RteErr(rte_errno) + "（hugepage 够不够？）");
+
+  rc = rte_eth_rx_queue_setup(port, 0, nrx, unsigned(socket), nullptr, self->pool_);
+  if (rc != 0) return fail("rx 队列创建失败: " + RteErr(rc));
+  rc = rte_eth_tx_queue_setup(port, 0, ntx, unsigned(socket), nullptr);
+  if (rc != 0) return fail("tx 队列创建失败: " + RteErr(rc));
+
+  rc = rte_eth_dev_start(port);
+  if (rc != 0) return fail("端口启动失败: " + RteErr(rc));
+  self->started_ = true;
+
+  rte_ether_addr mac;
+  rc = rte_eth_macaddr_get(port, &mac);
+  if (rc != 0) return fail("读 MAC 失败: " + RteErr(rc));
+  std::memcpy(self->addr_.src_mac.b, mac.addr_bytes, 6);
+
+  self->txq_.assign(self->burst_, nullptr);
+  self->rxv_.assign(self->burst_, nullptr);
+  // 多段 mbuf（巨帧、或某些 PMD 的 scatter rx）要先线性化。9 KB 覆盖巨帧，
+  // 更大的按畸形包丢弃并计数，不静默截断。
+  self->scratch_.resize(9216);
+  return self;
+}
+
+bool DpdkEndpoint::LinkUp() const {
+  rte_eth_link link;
+  std::memset(&link, 0, sizeof link);
+  return rte_eth_link_get_nowait(port_, &link) == 0 && link.link_status == RTE_ETH_LINK_UP;
+}
+
+bool DpdkEndpoint::Enqueue(Bytes pkt) {
+  rte_mbuf* m = rte_pktmbuf_alloc(pool_);
+  if (m == nullptr) {
+    // 池耗尽：通常意味着对端不收、tx 描述符全被占着。和发送缓冲满同性质
+    ++tx_nombuf_;
+    ++send_fail_;
+    return false;
+  }
+  const std::size_t need = frame::kHeaderLen + pkt.size();
+  char* p = need <= 0xFFFF ? rte_pktmbuf_append(m, u16(need)) : nullptr;
+  if (p == nullptr) {
+    rte_pktmbuf_free(m);
+    ++send_fail_;
+    std::snprintf(err_, sizeof err_, "报文 %zu B 超出 mbuf 容量", pkt.size());
+    return false;
+  }
+  const std::size_t n =
+      frame::Encode(addr_, pkt, ip_id_++, udp_checksum_, MutBytes(reinterpret_cast<u8*>(p), need));
+  if (n != need) {  // 只可能是长度越界，上面已经挡住；兜底防静默发出半帧
+    rte_pktmbuf_free(m);
+    ++send_fail_;
+    std::snprintf(err_, sizeof err_, "帧编码失败（%zu B）", pkt.size());
+    return false;
+  }
+  txq_[qcount_++] = m;
+  return true;
+}
+
+bool DpdkEndpoint::SendQueued(Bytes pkt, Time now) {
+  if (!Enqueue(pkt)) return false;
+  if (qcount_ >= burst_) return FlushSend(now);
+  return true;
+}
+
+bool DpdkEndpoint::Send(Bytes pkt, Time now) {
+  // 立即发：连同队列里已排着的一起发出去，保持报文顺序
+  if (!Enqueue(pkt)) return false;
+  return FlushSend(now);
+}
+
+bool DpdkEndpoint::FlushSend(Time /*now*/) {
+  if (qcount_ == 0) return true;
+  ++tx_bursts_;
+  const u16 done = rte_eth_tx_burst(port_, 0, txq_.data(), u16(qcount_));
+  sent_ += done;
+  if (done < qcount_) {
+    // 没被收下的由我们负责释放——tx_burst 只接管它返回的那几个。
+    // 漏掉这一步的表现是 mbuf 池慢慢耗尽，最后 tx_nombuf 暴涨、吞吐归零。
+    const unsigned left = unsigned(qcount_ - done);
+    rte_pktmbuf_free_bulk(txq_.data() + done, left);
+    send_fail_ += left;
+  }
+  const bool all = done == qcount_;
+  qcount_ = 0;
+  return all;
+}
+
+std::size_t DpdkEndpoint::Recv(Batch* out, Time now) {
+  ++poll_calls_;
+  ++rx_bursts_;
+  const u16 got = rte_eth_rx_burst(port_, 0, rxv_.data(), u16(burst_));
+  if (got == 0) {
+    ++empty_polls_;
+    return 0;
+  }
+
+  std::size_t n = 0;
+  for (u16 i = 0; i < got; ++i) {
+    rte_mbuf* m = rxv_[i];
+    Bytes f;
+    if (m->nb_segs == 1) {
+      f = Bytes(rte_pktmbuf_mtod(m, const u8*), m->data_len);
+    } else {
+      if (m->pkt_len > scratch_.size()) {
+        ++rx_malformed_;
+        continue;
+      }
+      // 单段时 rte_pktmbuf_read 直接返回 mbuf 内指针；多段时才真的拷进 scratch_
+      const void* d = rte_pktmbuf_read(m, 0, m->pkt_len, scratch_.data());
+      if (d == nullptr) {
+        ++rx_malformed_;
+        continue;
+      }
+      f = Bytes(static_cast<const u8*>(d), m->pkt_len);
+    }
+
+    Bytes payload;
+    const frame::Verdict v =
+        frame::Decode(f, addr_.src_ip, addr_.src_port, udp_checksum_, &payload);
+    switch (v) {
+      case frame::Verdict::kOk:
+        break;
+      case frame::Verdict::kNotIpv4:
+      case frame::Verdict::kNotUdp:
+      case frame::Verdict::kNotForUs:
+      case frame::Verdict::kFragment:
+        ++rx_filtered_;
+        continue;
+      case frame::Verdict::kBadUdpChecksum:
+        ++rx_bad_csum_;
+        continue;
+      default:
+        ++rx_malformed_;
+        continue;
+    }
+    if (payload.empty()) continue;  // 0 长度报文对协议无意义，与 UdpSocket 一致
+
+    if (out->size() < n + 1) out->emplace_back();
+    // 这就是原型的那一次接收拷贝：mbuf → vector。容量够时 assign 不重新分配
+    (*out)[n].data.assign(payload.begin(), payload.end());
+    (*out)[n].at = now;
+    ++n;
+    ++recv_;
+  }
+  rte_pktmbuf_free_bulk(rxv_.data(), got);
+  if (n == 0) ++empty_polls_;
+  return n;
+}
+
+void DpdkEndpoint::ResetCounters() {
+  IoEndpoint::ResetCounters();
+  rx_bursts_ = tx_bursts_ = tx_nombuf_ = 0;
+  rx_filtered_ = rx_malformed_ = rx_bad_csum_ = 0;
+}
+
+}  // namespace xport

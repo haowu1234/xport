@@ -45,6 +45,7 @@ add_library(xport STATIC
   src/sim.cpp
   src/transport.cpp
   src/udp.cpp
+  src/udp_frame.cpp
 )
 add_library(xport::xport ALIAS xport)
 
@@ -66,6 +67,25 @@ xport_set_warnings(xport)
 # Winsock 不是 libc 的一部分，必须显式链接；POSIX 上 socket 就在 libc 里
 if(WIN32)
   target_link_libraries(xport PUBLIC ws2_32)
+endif()
+
+# DPDK 后端（原型）。默认关：只有 Linux 能编，且要装好 libdpdk（pkg-config 能找到）。
+# 单独成库而不是并进 xport：不开 DPDK 的用户不该被它的编译选项（-march、-include
+# rte_config.h）和几十个链接库牵连。
+option(XPORT_WITH_DPDK "Build the DPDK backend (Linux + libdpdk via pkg-config)" OFF)
+if(XPORT_WITH_DPDK)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "XPORT_WITH_DPDK 只支持 Linux")
+  endif()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
+  message(STATUS "xport: DPDK ${DPDK_VERSION}")
+  add_library(xport_dpdk STATIC src/dpdk.cpp)
+  add_library(xport::dpdk ALIAS xport_dpdk)
+  # DPDK 的 include 目录来自 IMPORTED 目标，CMake 默认按 SYSTEM 处理，
+  # 所以 -Wpedantic 不会对 DPDK 自己的头文件报警告
+  target_link_libraries(xport_dpdk PUBLIC xport PRIVATE PkgConfig::DPDK)
+  xport_set_warnings(xport_dpdk)
 endif()
 
 if(XPORT_BUILD_APPS)
@@ -90,9 +110,11 @@ if(XPORT_INSTALL)
   )
   # transport.h 把 ranges / send_buffer / rate_sample / sim 等都当成员类型用，
   # 所以整个 include/xport 都是公开头，一个不能少。
+  # dpdk.h 不装：DPDK 后端还是原型，xport_dpdk 也不导出。转正时再一起加进来。
   install(DIRECTORY include/xport
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     FILES_MATCHING PATTERN "*.h"
+    PATTERN "dpdk.h" EXCLUDE
   )
   install(EXPORT xportTargets
     NAMESPACE xport::
